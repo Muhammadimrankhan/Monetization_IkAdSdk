@@ -27,8 +27,12 @@ object FirebaseValue {
     var colorNativeBgDarkTheme = "#505050"
     var colorNativeBgBorderStokes = "#505050"
     var colorAdsAttribNative = "#000000"
+    @Volatile
     var IS_INTER_SHOWING = false
     var allAppInterstitialAdCount: Int = 0
+
+    /** Counter for [com.monetization.ikadplugin.ads.rewarded_interstitial.AdmobRewardedInterstitialAd.showRewardedInterstitial]; kept apart from the interstitial counter. */
+    var rewardedInterstitialAdCount: Int = 0
     var allAppInterstitialAdCountChange: Int = 2
     var SPLASH_TIME = 13L
     var darkTheme = false

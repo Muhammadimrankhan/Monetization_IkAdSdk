@@ -3,6 +3,7 @@ package com.monetization.ikadplugin.ads.native_ads
 import android.content.Context
 import android.view.View
 import android.widget.LinearLayout
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdLoader
 import com.google.android.gms.ads.AdRequest
@@ -10,139 +11,199 @@ import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.VideoOptions
 import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdOptions
+import com.monetization.ikadplugin.R
+import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.FirebaseValue
+import com.monetization.ikadplugin.ads.NativeShimmerEffect.addShimmerLayout
 import com.monetization.ikadplugin.ads.NativeViewPopulate
 import com.monetization.ikadplugin.ads.NativeViewPopulate.findActivity
-import com.monetization.ikadplugin.consent_sdk.GoogleMobileAdsConsentManager
-import com.monetization.ikadplugin.firebase_value_fetch.FetchConfig
-import com.monetization.ikadplugin.internetController.InternetController
-import com.monetization.ikadplugin.pref.AdSharedPreference
-import com.monetization.ikadplugin.ads.NativeShimmerEffect.addShimmerLayout
 import com.monetization.ikadplugin.ads_duration_tracker.AdClickDurationTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdRevenueTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdType
+import com.monetization.ikadplugin.firebase_value_fetch.FetchConfig
+import com.monetization.ikadplugin.pref.AdSharedPreference
 
+/**
+ * Native ad controller.
+ *
+ * Since 0.1.33:
+ * - Preloaded ads are cached per placement (a populate call takes the ad of its own placement
+ *   first and falls back to any other cached ad, as before).
+ * - Every frame gets its own request, so two native slots on one screen both fill.
+ * - A frame that asks while a preload is in flight shows the shimmer and receives that ad.
+ * - An ad that arrives after its screen was destroyed is destroyed, never shown.
+ * - When ads are off (premium, kill switch, no consent, offline) the frame is hidden.
+ * - Cached ads expire after one hour.
+ */
 class AdmobNativeAd {
 
     companion object {
         @Volatile
         private var INSTANCE: AdmobNativeAd? = null
 
-        fun getInstance(
-        ): AdmobNativeAd {
+        fun getInstance(): AdmobNativeAd {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: AdmobNativeAd().also { INSTANCE = it }
             }
         }
+
+        private const val STALE_LOAD_MILLIS = 60_000L
     }
 
-    private var canRequestAd = true
-    private var largeAndSmallNativeAd: NativeAd? = null
+    private class CachedAd(val ad: NativeAd, val loadedAt: Long)
 
-    /**
-     * Drops the cached reference once the ad has been handed to a view. The ad itself is destroyed
-     * later by [NativeViewPopulate], when its view is replaced or its screen is destroyed.
-     */
-    private fun clearNativeAd() {
-        largeAndSmallNativeAd = null
+    /** Everything needed to put an ad into one frame. */
+    private class FrameRequest(
+        val adViewType: Int,
+        val placement: String,
+        val context: Context,
+        val enable: Boolean,
+        val frame: LinearLayout,
+        val loadNewAd: Boolean,
+        val ctaColorPosition: Int,
+        val lifecycleOwner: LifecycleOwner?,
+        val fragmentKey: String?,
+        val onResult: ((Boolean) -> Unit)?,
+        val token: Any = Any()
+    )
+
+    private val cache = LinkedHashMap<String, CachedAd>()
+    private val preloadsInFlight = HashMap<String, Long>()
+    private val preloadWaiters = HashMap<String, MutableList<FrameRequest>>()
+    private var activeFrameLoads = 0
+
+    // region cache
+
+    private fun putCache(placement: String, ad: NativeAd) {
+        cache.remove(placement)?.ad?.destroy()
+        cache[placement] = CachedAd(ad, AdGate.now())
     }
 
-    private fun isScreenGone(context: Context): Boolean {
-        val activity = context.findActivity() ?: return false
-        return activity.isFinishing || activity.isDestroyed
-    }
-
-     fun onDestroyNativeAd(context: Context) {
-        try {
-            largeAndSmallNativeAd?.destroy()
-        } catch (e: Exception) {
-            AdClickDurationTracker.warn(context,
-                adType = "NATIVE",
-                stage = "DESTROY",
-                placement = "unknown",
-                message = "Failed destroying native ad: ${e.message}"
-            )
-        } finally {
-            largeAndSmallNativeAd = null
+    private fun dropExpired() {
+        val iterator = cache.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (!AdGate.isFresh(entry.value.loadedAt)) {
+                entry.value.ad.destroy()
+                iterator.remove()
+            }
         }
     }
 
+    /** The ad cached for [placement], else any cached ad (previous single-slot behaviour). */
+    private fun takeCachedAd(placement: String): NativeAd? {
+        dropExpired()
+        val key = if (cache.containsKey(placement)) placement else cache.keys.firstOrNull()
+        return key?.let { cache.remove(it)?.ad }
+    }
+
+    private fun preloadInFlightFor(placement: String): String? {
+        val now = AdGate.now()
+        preloadsInFlight.entries.removeAll { now - it.value > STALE_LOAD_MILLIS }
+        return when {
+            preloadsInFlight.containsKey(placement) -> placement
+            else -> preloadsInFlight.keys.firstOrNull()
+        }
+    }
 
     fun hasLargeAdOrLoading(): Boolean {
-        return (largeAndSmallNativeAd != null || !canRequestAd)
+        return hasLargeAd() || preloadInFlightFor("") != null || activeFrameLoads > 0
     }
 
     fun hasLargeAd(): Boolean {
-        return largeAndSmallNativeAd != null
+        dropExpired()
+        return cache.isNotEmpty()
     }
 
-    fun preLoadNativeAd(
-        adIdNativeReference: String, context: Context, enable: Boolean
+    /**
+     * Native ads shown on screen are destroyed automatically with their screen, so this no
+     * longer throws away the preloaded ad meant for the next screen. Use [clearNativeCache]
+     * to release preloaded ads explicitly.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun onDestroyNativeAd(context: Context) {
+        dropExpired()
+    }
+
+    /** Destroys every preloaded (not displayed) native ad. */
+    fun clearNativeCache() {
+        cache.values.forEach { it.ad.destroy() }
+        cache.clear()
+    }
+
+    // endregion
+
+    // region loading
+
+    private fun load(
+        placement: String,
+        context: Context,
+        onLoaded: (NativeAd) -> Unit,
+        onFailed: () -> Unit
     ) {
-        try {
-            if (!FirebaseValue.ALL_ADS_OFF_ENABLE && GoogleMobileAdsConsentManager.getInstance(
-                    context
-                ).canRequestAds && enable && !AdSharedPreference.getInstance(context).isAppPurchased && InternetController.getInstance(
-                    context
-                ).isInternetConnected
-            ) {
-                if (largeAndSmallNativeAd == null) {
-                    if (!canRequestAd) {
-                        return
-                    }
-                    canRequestAd = false
-                    AdClickDurationTracker.adRequestCalling(context,
-                        adType = AdType.NATIVE,
-                        adIdReferenceName = adIdNativeReference
-                    )
-                    val adId = FetchConfig.getNativeId(adIdNativeReference)
-                    val builder = AdLoader.Builder(
-                        context, adId
-                    )
-                    builder.forNativeAd { newNativeAd: NativeAd ->
-                        canRequestAd = true
-                        newNativeAd.setOnPaidEventListener(
-                            AdRevenueTracker.paidEventListener(
-                                context, AdType.NATIVE, adIdNativeReference, adId
-                            ) { newNativeAd.responseInfo }
-                        )
-                        largeAndSmallNativeAd = newNativeAd
-                        AdClickDurationTracker.adRequestMatch(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                    }
-                    builder.withNativeAdOptions(
-                        NativeAdOptions.Builder().setVideoOptions(
-                            VideoOptions.Builder().setStartMuted(true).build()
-                        ).build()
-                    )
-
-                    val adLoader = builder.withAdListener(object : AdListener() {
-                        override fun onAdClicked() {
-                            super.onAdClicked()
-
-                            AdClickDurationTracker.startTracking(context,
-                                adType = AdType.NATIVE,
-                                adIdReferenceName = adIdNativeReference
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                            super.onAdFailedToLoad(loadAdError)
-                            AdClickDurationTracker.adRequestFail(context,
-                                adType = AdType.NATIVE,
-                                adIdReferenceName = adIdNativeReference
-                            )
-                            canRequestAd = true
-                            clearNativeAd()
-                        }
-                    }).build()
-                    adLoader.loadAd(AdRequest.Builder().build())
-                }
+        AdClickDurationTracker.adRequestCalling(
+            context, adType = AdType.NATIVE, adIdReferenceName = placement
+        )
+        val adId = FetchConfig.getNativeId(placement)
+        AdLoader.Builder(context, adId)
+            .forNativeAd { newNativeAd: NativeAd ->
+                newNativeAd.setOnPaidEventListener(
+                    AdRevenueTracker.paidEventListener(
+                        context, AdType.NATIVE, placement, adId
+                    ) { newNativeAd.responseInfo }
+                )
+                AdClickDurationTracker.adRequestMatch(
+                    context, adType = AdType.NATIVE, adIdReferenceName = placement
+                )
+                onLoaded(newNativeAd)
             }
+            .withNativeAdOptions(
+                NativeAdOptions.Builder().setVideoOptions(
+                    VideoOptions.Builder().setStartMuted(true).build()
+                ).build()
+            )
+            .withAdListener(object : AdListener() {
+                override fun onAdClicked() {
+                    AdClickDurationTracker.startTracking(
+                        context, adType = AdType.NATIVE, adIdReferenceName = placement
+                    )
+                }
+
+                override fun onAdFailedToLoad(loadAdError: LoadAdError) {
+                    AdClickDurationTracker.adRequestFail(
+                        context, adType = AdType.NATIVE, adIdReferenceName = placement
+                    )
+                    onFailed()
+                }
+            })
+            .build()
+            .loadAd(AdRequest.Builder().build())
+    }
+
+    fun preLoadNativeAd(adIdNativeReference: String, context: Context, enable: Boolean) {
+        try {
+            if (!enable || !AdGate.canRequestAds(context)) return
+            dropExpired()
+            if (cache.containsKey(adIdNativeReference)) return
+            if (preloadsInFlight.containsKey(adIdNativeReference)) return
+            preloadsInFlight[adIdNativeReference] = AdGate.now()
+            load(
+                adIdNativeReference, context,
+                onLoaded = { ad ->
+                    preloadsInFlight.remove(adIdNativeReference)
+                    onPreloadLoaded(adIdNativeReference, ad)
+                },
+                onFailed = {
+                    preloadsInFlight.remove(adIdNativeReference)
+                    preloadWaiters.remove(adIdNativeReference)?.forEach { request ->
+                        if (isCurrent(request)) hideFrame(request)
+                    }
+                }
+            )
         } catch (e: Exception) {
-            AdClickDurationTracker.error(context,
+            preloadsInFlight.remove(adIdNativeReference)
+            AdClickDurationTracker.error(
+                context,
                 adType = "NATIVE",
                 stage = "PRELOAD",
                 placement = adIdNativeReference,
@@ -152,9 +213,154 @@ class AdmobNativeAd {
         }
     }
 
-//    populateCallback: (Any) -> Unit
-//   populateCallback.invoke(it)
+    /** First frame still waiting gets the ad; other waiting frames start their own request. */
+    private fun onPreloadLoaded(placement: String, ad: NativeAd) {
+        val waiting = preloadWaiters.remove(placement).orEmpty().filter { isCurrent(it) }
+        if (waiting.isEmpty()) {
+            putCache(placement, ad)
+            return
+        }
+        deliver(waiting.first(), ad)
+        waiting.drop(1).forEach { loadForFrame(it) }
+    }
 
+    private fun loadForFrame(request: FrameRequest) {
+        try {
+            activeFrameLoads++
+            load(
+                request.placement, request.context,
+                onLoaded = { ad ->
+                    activeFrameLoads--
+                    deliver(request, ad)
+                },
+                onFailed = {
+                    activeFrameLoads--
+                    if (isCurrent(request)) hideFrame(request)
+                }
+            )
+        } catch (e: Exception) {
+            activeFrameLoads--
+            AdClickDurationTracker.error(
+                request.context,
+                adType = "NATIVE",
+                stage = "LOAD_AND_SHOW",
+                placement = request.placement,
+                throwable = e,
+                message = "Native load-and-show flow failed."
+            )
+            if (isCurrent(request)) hideFrame(request)
+        }
+    }
+
+    // endregion
+
+    // region frames
+
+    private fun isCurrent(request: FrameRequest): Boolean =
+        request.frame.getTag(R.id.ik_ad_request) === request.token
+
+    private fun isScreenGone(context: Context): Boolean {
+        val activity = context.findActivity() ?: return false
+        return activity.isFinishing || activity.isDestroyed
+    }
+
+    private fun hideFrame(request: FrameRequest) {
+        request.frame.setTag(R.id.ik_ad_request, null)
+        NativeViewPopulate.clearAdFrame(request.frame)
+        request.frame.visibility = View.GONE
+        request.onResult?.invoke(false)
+    }
+
+    /** A loaded ad arrives for [request]: show it, cache it, or destroy it. */
+    private fun deliver(request: FrameRequest, ad: NativeAd) {
+        when {
+            isScreenGone(request.context) -> ad.destroy() // nobody can ever see it
+            AdSharedPreference.getInstance(request.context).isAppPurchased || FirebaseValue.ALL_ADS_OFF_ENABLE -> {
+                ad.destroy()
+                if (isCurrent(request)) hideFrame(request)
+            }
+
+            !isCurrent(request) -> putCache(request.placement, ad) // frame moved on; keep for later
+            else -> display(request, ad)
+        }
+    }
+
+    private fun display(request: FrameRequest, ad: NativeAd) {
+        try {
+            request.frame.setTag(R.id.ik_ad_request, null)
+            NativeViewPopulate.addLargeNativeView(
+                context = request.context,
+                adFrame = request.frame,
+                ad = ad,
+                adViewType = request.adViewType,
+                nativeCtaColorAdPosition = request.ctaColorPosition,
+                lifecycleOwner = request.lifecycleOwner
+            )
+            AdClickDurationTracker.adShow(
+                request.context, adType = AdType.NATIVE, adIdReferenceName = request.placement
+            )
+            request.fragmentKey?.let { shownFragmentAds.add(it) }
+            request.onResult?.invoke(true)
+            if (request.loadNewAd) {
+                preLoadNativeAd(request.placement, request.context, request.enable)
+            }
+        } catch (e: Exception) {
+            AdClickDurationTracker.warn(
+                request.context,
+                adType = "NATIVE",
+                stage = "POPULATE",
+                placement = request.placement,
+                message = "Native populate failed: ${e.message}"
+            )
+            ad.destroy()
+            hideFrame(request)
+        }
+    }
+
+    /** Shared entry for every populate / load-and-show call. */
+    private fun showInFrame(request: FrameRequest) {
+        try {
+            if (!request.enable || !AdGate.canRequestAds(request.context)) {
+                hideFrame(request)
+                return
+            }
+            request.frame.setTag(R.id.ik_ad_request, request.token)
+
+            val cached = takeCachedAd(request.placement)
+            if (cached != null) {
+                display(request, cached)
+                return
+            }
+            addShimmerLayout(request.frame, request.adViewType, request.context)
+            val preload = preloadInFlightFor(request.placement)
+            if (preload != null) {
+                preloadWaiters.getOrPut(preload) { mutableListOf() }.add(request)
+                return
+            }
+            loadForFrame(request)
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                request.context,
+                adType = "NATIVE",
+                stage = "SHOW_IN_FRAME",
+                placement = request.placement,
+                throwable = e,
+                message = "Native show flow failed."
+            )
+            hideFrame(request)
+        }
+    }
+
+    // endregion
+
+    // region public API
+
+    /**
+     * @param lifecycleOwner optional owner the ad is destroyed with (pass a Fragment's
+     * viewLifecycleOwner); defaults to the activity of [context].
+     * @param onResult optional: true when an ad is shown in [adFrame], false when the frame
+     * was hidden (ads off, no fill, error).
+     */
     fun populateNativeAd(
         adViewType: Int,
         adIdNativeReference: String,
@@ -162,62 +368,17 @@ class AdmobNativeAd {
         enable: Boolean,
         adFrame: LinearLayout,
         loadNewAd: Boolean = false,
-        nativeCtaColorAdPosition: Int = -1
+        nativeCtaColorAdPosition: Int = -1,
+        lifecycleOwner: LifecycleOwner? = null,
+        onResult: ((Boolean) -> Unit)? = null
     ) {
-        if (!FirebaseValue.ALL_ADS_OFF_ENABLE &&
-            GoogleMobileAdsConsentManager.getInstance(context).canRequestAds &&
-            enable &&
-            !AdSharedPreference.getInstance(context).isAppPurchased &&
-            InternetController.getInstance(context).isInternetConnected
-        ) {
-            if (largeAndSmallNativeAd != null) {
-                largeAndSmallNativeAd?.let {
-                    try {
-                        AdClickDurationTracker.adShow(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                        NativeViewPopulate.addLargeNativeView(
-                            context = context,
-                            adFrame = adFrame,
-                            ad = it,
-                            adViewType = adViewType,
-                            nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                        )
-                        clearNativeAd()
-                        if (loadNewAd) {
-                            preLoadNativeAd(
-                                adIdNativeReference,
-                                context,
-                                enable
-                            )
-                        }
-                    } catch (e: Exception) {
-                        AdClickDurationTracker.warn(context,
-                            adType = "NATIVE",
-                            stage = "POPULATE",
-                            placement = adIdNativeReference,
-                            message = "Native populate failed: ${e.message}"
-                        )
-                        NativeViewPopulate.clearAdFrame(adFrame)
-                        adFrame.visibility = View.GONE
-                    }
-                }
-            } else {
-                loadAndShowNativeAd(
-                    adIdNativeReference = adIdNativeReference,
-                    adLayout = adFrame,
-                    context = context,
-                    enable = enable,
-                    adViewType = adViewType,
-                    loadNewAd = loadNewAd,
-                    nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                )
-            }
-
-        }
+        showInFrame(
+            FrameRequest(
+                adViewType, adIdNativeReference, context, enable, adFrame, loadNewAd,
+                nativeCtaColorAdPosition, lifecycleOwner, null, onResult
+            )
+        )
     }
-
 
     fun loadAndShowNativeAd(
         adIdNativeReference: String,
@@ -228,141 +389,11 @@ class AdmobNativeAd {
         loadNewAd: Boolean = false,
         nativeCtaColorAdPosition: Int = -1
     ) {
-        try {
-            if (!FirebaseValue.ALL_ADS_OFF_ENABLE && GoogleMobileAdsConsentManager.getInstance(
-                    context
-                ).canRequestAds && enable && !AdSharedPreference.getInstance(context).isAppPurchased && InternetController.getInstance(
-                    context
-                ).isInternetConnected
-            ) {
-                if (largeAndSmallNativeAd == null) {
-                    if (!canRequestAd) {
-                        return
-                    }
-                    addShimmerLayout(
-                        adLayout, adViewType, context
-                    )
-                    canRequestAd = false
-                    AdClickDurationTracker.adRequestCalling(context,
-                        adType = AdType.NATIVE,
-                        adIdReferenceName = adIdNativeReference
-                    )
-                    val adId = FetchConfig.getNativeId(adIdNativeReference)
-                    val builder = AdLoader.Builder(
-                        context, adId
-                    )
-                    builder.forNativeAd { newNativeAd: NativeAd ->
-                        canRequestAd = true
-//                        if (isScreenGone(context)) {
-//                            // Loaded after the screen closed: there is no view to show it in.
-//                            newNativeAd.destroy()
-//                            return@forNativeAd
-//                        }
-                        newNativeAd.setOnPaidEventListener(
-                            AdRevenueTracker.paidEventListener(
-                                context, AdType.NATIVE, adIdNativeReference, adId
-                            ) { newNativeAd.responseInfo }
-                        )
-                        largeAndSmallNativeAd = newNativeAd
-                        AdClickDurationTracker.adRequestMatch(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                        largeAndSmallNativeAd?.let {
-                            AdClickDurationTracker.adShow(context,
-                                adType = AdType.NATIVE,
-                                adIdReferenceName = adIdNativeReference
-                            )
-                            NativeViewPopulate.addLargeNativeView(
-                                context = context,
-                                adFrame = adLayout,
-                                ad = it,
-                                adViewType = adViewType,
-                                nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                            )
-                            clearNativeAd()
-                            if (loadNewAd) {
-                                preLoadNativeAd(
-                                    adIdNativeReference,
-                                    context,
-                                    enable
-                                )
-                            }
-                        }
-                    }
-                    builder.withNativeAdOptions(
-                        NativeAdOptions.Builder().setVideoOptions(
-                            VideoOptions.Builder().setStartMuted(true).build()
-                        ).build()
-                    )
-
-                    val adLoader = builder.withAdListener(object : AdListener() {
-                        override fun onAdClicked() {
-                            super.onAdClicked()
-
-                            AdClickDurationTracker.startTracking(context,
-                                adType = AdType.NATIVE,
-                                adIdReferenceName = adIdNativeReference
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                            super.onAdFailedToLoad(loadAdError)
-                            AdClickDurationTracker.adRequestFail(context,
-                                adType = AdType.NATIVE,
-                                adIdReferenceName = adIdNativeReference
-                            )
-
-                            canRequestAd = true
-                            clearNativeAd()
-                            NativeViewPopulate.clearAdFrame(adLayout)
-                            adLayout.visibility = View.GONE
-                        }
-                    }).build()
-                    adLoader.loadAd(AdRequest.Builder().build())
-                } else {
-                    largeAndSmallNativeAd?.let {
-                        addShimmerLayout(
-                            adLayout, adViewType, context
-                        )
-                        AdClickDurationTracker.adShow(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                        NativeViewPopulate.addLargeNativeView(
-                            context = context,
-                            adFrame = adLayout,
-                            ad = it,
-                            adViewType = adViewType,
-                            nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                        )
-                        clearNativeAd()
-                        if (loadNewAd) {
-                            preLoadNativeAd(
-                                adIdNativeReference,
-                                context,
-                                enable
-                            )
-                        }
-                    }
-                }
-            } else {
-                NativeViewPopulate.clearAdFrame(adLayout)
-                adLayout.visibility = View.GONE
-            }
-        } catch (e: Exception) {
-            AdClickDurationTracker.error(context,
-                adType = "NATIVE",
-                stage = "LOAD_AND_SHOW",
-                placement = adIdNativeReference,
-                throwable = e,
-                message = "Native load-and-show flow failed."
-            )
-            NativeViewPopulate.clearAdFrame(adLayout)
-            adLayout.visibility = View.GONE
-        }
+        populateNativeAd(
+            adViewType, adIdNativeReference, context, enable, adLayout, loadNewAd,
+            nativeCtaColorAdPosition
+        )
     }
-
 
     val shownFragmentAds = HashSet<String>()
 
@@ -383,70 +414,19 @@ class AdmobNativeAd {
         loadNewAd: Boolean = false,
         nativeCtaColorAdPosition: Int = -1,
         isFragmentCall: Boolean = false,
-        fragmentKey: String? = null
+        fragmentKey: String? = null,
+        lifecycleOwner: LifecycleOwner? = null
     ) {
-        try {
-            if (!FirebaseValue.ALL_ADS_OFF_ENABLE &&
-                GoogleMobileAdsConsentManager.getInstance(context).canRequestAds &&
-                enable &&
-                !AdSharedPreference.getInstance(context).isAppPurchased &&
-                InternetController.getInstance(context).isInternetConnected
-            ) {
-
-                // Sirf fragment case me check lagana hai
-                if (isFragmentCall && !fragmentKey.isNullOrEmpty() && shownFragmentAds.contains(
-                        fragmentKey
-                    )
-                ) {
-                    return
-                }
-                if (largeAndSmallNativeAd != null) {
-                    largeAndSmallNativeAd?.let { ad ->
-                        try {
-                            NativeViewPopulate.addLargeNativeView(
-                                context = context,
-                                adFrame = adFrame,
-                                ad = ad,
-                                adViewType = adViewType,
-                                nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                            )
-                            if (isFragmentCall && !fragmentKey.isNullOrEmpty()) {
-                                shownFragmentAds.add(fragmentKey)
-                            }
-                            clearNativeAd()
-                            if (loadNewAd) {
-                                preLoadNativeAd(
-                                    adIdNativeReference,
-                                    context,
-                                    enable
-                                )
-                            }
-
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                } else {
-                    loadAndShowNativeAdForFragment(
-                        adIdNativeReference = adIdNativeReference,
-                        adLayout = adFrame,
-                        context = context,
-                        enable = enable,
-                        adViewType = adViewType,
-                        loadNewAd = loadNewAd,
-                        nativeCtaColorAdPosition = nativeCtaColorAdPosition,
-                        isFragmentCall = isFragmentCall,
-                        fragmentKey = if (isFragmentCall) fragmentKey else null
-                    )
-                }
-            } else {
-                NativeViewPopulate.clearAdFrame(adFrame)
-                adFrame.visibility = View.GONE
-            }
-        } catch (e: Exception) {
-            NativeViewPopulate.clearAdFrame(adFrame)
-            adFrame.visibility = View.GONE
+        val key = if (isFragmentCall && !fragmentKey.isNullOrEmpty()) fragmentKey else null
+        if (key != null && shownFragmentAds.contains(key) && AdGate.canRequestAds(context) && enable) {
+            return // already shown once for this fragment
         }
+        showInFrame(
+            FrameRequest(
+                adViewType, adIdNativeReference, context, enable, adFrame, loadNewAd,
+                nativeCtaColorAdPosition, lifecycleOwner, key, null
+            )
+        )
     }
 
     fun loadAndShowNativeAdForFragment(
@@ -458,113 +438,14 @@ class AdmobNativeAd {
         loadNewAd: Boolean = false,
         nativeCtaColorAdPosition: Int = -1,
         isFragmentCall: Boolean = false,
-        fragmentKey: String? = null
+        fragmentKey: String? = null,
+        lifecycleOwner: LifecycleOwner? = null
     ) {
-        try {
-            if (!FirebaseValue.ALL_ADS_OFF_ENABLE &&
-                GoogleMobileAdsConsentManager.getInstance(context).canRequestAds &&
-                enable &&
-                !AdSharedPreference.getInstance(context).isAppPurchased &&
-                InternetController.getInstance(context).isInternetConnected
-            ) {
-                // Sirf fragment case me block
-                if (isFragmentCall && !fragmentKey.isNullOrEmpty() && shownFragmentAds.contains(
-                        fragmentKey
-                    )
-                ) {
-                    return
-                }
-
-                if (!canRequestAd) {
-                    return
-                }
-                addShimmerLayout(adLayout, adViewType, context)
-                canRequestAd = false
-                AdClickDurationTracker.adRequestCalling(context,
-                    adType = AdType.NATIVE,
-                    adIdReferenceName = adIdNativeReference
-                )
-                val adId = FetchConfig.getNativeId(adIdNativeReference)
-                val builder = AdLoader.Builder(context, adId)
-
-                builder.forNativeAd { newNativeAd: NativeAd ->
-                    canRequestAd = true
-                    newNativeAd.setOnPaidEventListener(
-                        AdRevenueTracker.paidEventListener(
-                            context, AdType.NATIVE, adIdNativeReference, adId
-                        ) { newNativeAd.responseInfo }
-                    )
-                    largeAndSmallNativeAd = newNativeAd
-                    AdClickDurationTracker.adRequestMatch(context,
-                        adType = AdType.NATIVE,
-                        adIdReferenceName = adIdNativeReference
-                    )
-                    largeAndSmallNativeAd?.let {
-                        AdClickDurationTracker.adShow(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                        NativeViewPopulate.addLargeNativeView(
-                            context = context,
-                            adFrame = adLayout,
-                            ad = it,
-                            adViewType = adViewType,
-                            nativeCtaColorAdPosition = nativeCtaColorAdPosition
-                        )
-                        if (isFragmentCall && !fragmentKey.isNullOrEmpty()) {
-                            shownFragmentAds.add(fragmentKey)
-                        }
-                        clearNativeAd()
-
-                        if (loadNewAd) {
-                            preLoadNativeAd(
-                                adIdNativeReference,
-                                context,
-                                enable
-                            )
-                        }
-                    }
-                }
-
-                builder.withNativeAdOptions(
-                    NativeAdOptions.Builder().setVideoOptions(
-                        VideoOptions.Builder().setStartMuted(true).build()
-                    ).build()
-                )
-
-                val adLoader = builder.withAdListener(object : AdListener() {
-                    override fun onAdClicked() {
-                        super.onAdClicked()
-
-                        AdClickDurationTracker.startTracking(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                    }
-
-                    override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                        super.onAdFailedToLoad(loadAdError)
-                        AdClickDurationTracker.adRequestFail(context,
-                            adType = AdType.NATIVE,
-                            adIdReferenceName = adIdNativeReference
-                        )
-                        canRequestAd = true
-                        clearNativeAd()
-                        NativeViewPopulate.clearAdFrame(adLayout)
-                        adLayout.visibility = View.GONE
-                    }
-                }).build()
-
-                adLoader.loadAd(AdRequest.Builder().build())
-
-            } else {
-                NativeViewPopulate.clearAdFrame(adLayout)
-                adLayout.visibility = View.GONE
-            }
-        } catch (e: Exception) {
-            NativeViewPopulate.clearAdFrame(adLayout)
-            adLayout.visibility = View.GONE
-        }
+        populateNativeAdForFragment(
+            adViewType, adIdNativeReference, context, enable, adLayout, loadNewAd,
+            nativeCtaColorAdPosition, isFragmentCall, fragmentKey, lifecycleOwner
+        )
     }
 
+    // endregion
 }

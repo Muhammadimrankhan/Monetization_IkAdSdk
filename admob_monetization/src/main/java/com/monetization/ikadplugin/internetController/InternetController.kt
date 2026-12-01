@@ -30,8 +30,9 @@ class InternetController private constructor(context: Context) {
                     return connectivityManager.getNetworkCapabilities(network)
                         .isNetworkCapabilitiesValid()
                 }
-            } catch (_: Exception) {
-            }
+            } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
+        }
             return false
         }
 
@@ -58,8 +59,9 @@ class InternetController private constructor(context: Context) {
                     }
                 }
                 return false
-            } catch (_: Exception) {
-            }
+            } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
+        }
             return false
         }
 

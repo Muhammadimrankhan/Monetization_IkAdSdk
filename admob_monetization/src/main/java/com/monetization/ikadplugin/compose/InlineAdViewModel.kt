@@ -1,93 +1,97 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
+import android.content.Context
+import android.content.MutableContextWrapper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.android.gms.ads.AdView
+import com.monetization.ikadplugin.ads.NativeViewPopulate
 import com.monetization.ikadplugin.one_time_purchase.ProductsPurchaseHelper
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import com.monetization.ikadplugin.subscription.SubscriptionHelper
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 
 /**
  * Shared machinery for [NativeAdViewModel] and [BannerAdViewModel].
  *
- * The ad classes (`AdmobNativeAd`, `AdmobBannerAd`, `AdmobCollapsibleBannerAd`) report nothing back
- * to their callers: they load into the `LinearLayout` they were handed, hide it on failure, and
- * swap the shimmer for the real ad view on success. So instead of load callbacks, this ViewModel
- * watches that frame and derives [AdSlotState] from it.
- *
- * The frame is owned **here**, not by composition. That is what lets a loaded ad survive navigating
- * away and back: the same view — still holding the same ad — is handed straight back to the new
- * composition, with no shimmer and no fresh ad request. A slot that ended up [AdSlotState.Hidden]
- * (failed to fill, or was suppressed) has nothing worth keeping, so re-entering the screen retries.
+ * The ViewModel owns the ad frame, so a loaded ad survives navigation, LazyColumn scroll-out and
+ * configuration changes without a new request:
+ * - the frame (and every ad view in it) is built on a [MutableContextWrapper]; on rotation it is
+ *   re-pointed to the new activity, and while the slot is off screen it points to the
+ *   application context, so a back-stack ViewModel never keeps a destroyed activity alive;
+ * - ads in the slot follow [slotLifecycleOwner]: resumed while the slot is composed on a resumed
+ *   screen, paused otherwise (banners stop refreshing), destroyed in [onCleared];
+ * - state comes from the ad classes' result callback (no polling), with a 20 s safety timeout.
  */
 abstract class InlineAdViewModel internal constructor(
     protected val placementKey: String,
     private val adViewClass: Class<*>,
 ) : ViewModel() {
 
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-
     private val _state = MutableStateFlow<AdSlotState>(AdSlotState.Idle)
     val state: StateFlow<AdSlotState> = _state.asStateFlow()
 
-    private var watchJob: Job? = null
-
     private var adFrame: LinearLayout? = null
-    private var frameActivity: Activity? = null
+    private var frameContext: MutableContextWrapper? = null
+    private var frameActivityRef: WeakReference<Activity>? = null
+    private var appContext: Context? = null
 
     /** Inputs of the last accepted request, so recomposition alone can't trigger a reload. */
     private var lastRequest: Any? = null
 
+    /** Increments on every new request / release, so late results of old requests are ignored. */
+    private var requestId = 0
+    private var timeoutJob: Job? = null
+
+    private val slotLifecycle = SlotLifecycle()
+
+    /** The lifecycle the ads of this slot are bound to (never the activity's). */
+    internal val slotLifecycleOwner: LifecycleOwner get() = slotLifecycle
+
     init {
-        scope.launch {
-            ProductsPurchaseHelper.getInstance().appPurchased.collect { purchased ->
-                if (purchased) {
-                    watchJob?.cancel()
-                    releaseFrame()
-                    _state.value = AdSlotState.Hidden
-                }
+        viewModelScope.launch {
+            merge(
+                ProductsPurchaseHelper.getInstance().appPurchased,
+                SubscriptionHelper.getInstance().appSubscribed
+            ).collect { purchased ->
+                if (purchased) hideAndRelease()
             }
         }
     }
 
+    // region frame
+
     /**
      * The frame this placement loads into, ready to be attached by an `AndroidView` factory.
-     *
-     * Detaching happens **only** here. The frame outlives any single composition, so when the
-     * screen is re-entered it may still be parented by the previous (now discarded) AndroidView
-     * node, and adding it twice would throw.
+     * Detaching from a previous (discarded) AndroidView node happens only here.
      */
     internal fun frameToAttach(activity: Activity): LinearLayout =
         frameFor(activity).also { frame ->
             (frame.parent as? ViewGroup)?.removeView(frame)
         }
 
-    /**
-     * The frame this placement loads into, reused for as long as [activity] is the same instance.
-     * A new Activity (a configuration change) makes the cached view stale — it is bound to a dead
-     * context — so it is dropped and the placement starts over.
-     *
-     * Never touches the frame's parent: this runs from `LaunchedEffect`, which fires *after* the
-     * AndroidView factory has already attached the frame. Detaching here would tear the live ad
-     * straight back out of the layout.
-     */
     private fun frameFor(activity: Activity): LinearLayout {
-        val cached = adFrame
-        if (cached != null && frameActivity === activity) return cached
-
-        releaseFrame()
-        val fresh = LinearLayout(activity).apply {
+        appContext = activity.applicationContext
+        val existing = adFrame
+        if (existing != null) {
+            pointFrameAt(activity)
+            return existing
+        }
+        val wrapper = MutableContextWrapper(activity)
+        val fresh = LinearLayout(wrapper).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -95,104 +99,149 @@ abstract class InlineAdViewModel internal constructor(
             )
         }
         adFrame = fresh
-        frameActivity = activity
-        lastRequest = null
-        _state.value = AdSlotState.Idle
+        frameContext = wrapper
+        frameActivityRef = WeakReference(activity)
         return fresh
     }
 
+    /** Re-points the frame and the banner inside it at [context] (an activity or the app). */
+    private fun pointFrameAt(context: Context) {
+        frameContext?.baseContext = context
+        (findAdView(adFrame, AdView::class.java)?.context as? MutableContextWrapper)?.baseContext = context
+        if (context is Activity) {
+            if (frameActivityRef?.get() !== context && _state.value == AdSlotState.Loading) {
+                // The activity changed while a request was in flight: let the next load() retry.
+                lastRequest = null
+            }
+            frameActivityRef = WeakReference(context)
+        }
+    }
+
+    /** Context the ad classes should inflate with: follows the activity across rotations. */
+    protected fun frameContext(activity: Activity): Context = frameFor(activity).context
+
+    // endregion
+
+    // region slot lifecycle (driven by the composable)
+
+    internal fun onScreenState(state: Lifecycle.State) {
+        val target = when {
+            state.isAtLeast(Lifecycle.State.RESUMED) -> Lifecycle.State.RESUMED
+            state.isAtLeast(Lifecycle.State.STARTED) -> Lifecycle.State.STARTED
+            else -> Lifecycle.State.CREATED
+        }
+        slotLifecycle.moveTo(target)
+    }
+
+    /** The slot left composition (navigation, scroll-out): pause ads and drop the activity. */
+    internal fun onSlotDetached() {
+        slotLifecycle.moveTo(Lifecycle.State.CREATED)
+        appContext?.let { pointFrameAt(it) }
+        frameActivityRef = null
+    }
+
+    // endregion
+
+    // region loading
+
     /**
-     * Called on every entry to the screen. Does nothing when an ad is already showing in the cached
-     * frame; requests one otherwise — including after a previous failure.
+     * Called on every entry to the screen. Does nothing when an ad is already showing in the
+     * cached frame; requests one otherwise, including after a previous failure.
      *
-     * [load] must call into the relevant ad class with the frame from [frameFor].
+     * [load] must call into the ad class with the frame and pass `onResult` through.
      */
     protected fun requestLoad(
         requestKey: Any,
         activity: Activity,
         allowed: Boolean,
-        load: (LinearLayout) -> Unit
+        load: (frame: LinearLayout, onResult: (Boolean) -> Unit) -> Unit
     ) {
         val frame = frameFor(activity)
 
-        if (_state.value == AdSlotState.Loading) return
+        if (_state.value == AdSlotState.Loading && lastRequest != null) return
         if (_state.value == AdSlotState.Loaded &&
             requestKey == lastRequest &&
             containsAdView(frame, adViewClass)
         ) {
-            // Already filled and still intact — reuse it as-is. No refresh, no new request.
-            return
+            return // already filled and intact: reuse it, no new request
         }
 
         lastRequest = requestKey
+        val id = ++requestId
+        timeoutJob?.cancel()
 
         if (!allowed) {
-            watchJob?.cancel()
+            NativeViewPopulate.clearAdFrame(frame)
             _state.value = AdSlotState.Hidden
             return
         }
 
-        findAdView(frame, adViewClass)?.let(::destroyAdView)
-        frame.removeAllViews()
+        NativeViewPopulate.clearAdFrame(frame)
         frame.visibility = View.VISIBLE
         _state.value = AdSlotState.Loading
-        load(frame)
-        watchFrame(frame)
+        timeoutJob = viewModelScope.launch {
+            delay(LOAD_TIMEOUT_MS)
+            if (id == requestId && _state.value == AdSlotState.Loading) {
+                _state.value = AdSlotState.Hidden
+            }
+        }
+        load(frame) { shown ->
+            if (id != requestId) return@load // result of a request that was replaced
+            timeoutJob?.cancel()
+            _state.value = if (shown) AdSlotState.Loaded else AdSlotState.Hidden
+        }
     }
 
     /** Drops the cached ad so the next entry to the screen requests a fresh one. */
     fun reset() {
-        watchJob?.cancel()
+        requestId++
+        timeoutJob?.cancel()
         releaseFrame()
         lastRequest = null
         _state.value = AdSlotState.Idle
     }
 
-    private fun watchFrame(frame: LinearLayout) {
-        watchJob?.cancel()
-        watchJob = scope.launch {
-            var waited = 0L
-            while (isActive && waited < LOAD_TIMEOUT_MS) {
-                delay(POLL_INTERVAL_MS)
-                waited += POLL_INTERVAL_MS
-
-                if (frame.visibility == View.GONE) {
-                    // The ad class hides the frame when the request is suppressed or fails.
-                    _state.value = AdSlotState.Hidden
-                    return@launch
-                }
-                if (containsAdView(frame, adViewClass)) {
-                    _state.value = AdSlotState.Loaded
-                    return@launch
-                }
-            }
-            // Never filled and never explicitly failed: don't leave a shimmer up forever.
-            if (_state.value == AdSlotState.Loading) _state.value = AdSlotState.Hidden
-        }
+    private fun hideAndRelease() {
+        requestId++
+        timeoutJob?.cancel()
+        adFrame?.let { NativeViewPopulate.clearAdFrame(it) }
+        _state.value = AdSlotState.Hidden
     }
-
-    /** Lets a subclass destroy the ad view it cached (e.g. `AdView.destroy()`) before it is dropped. */
-    protected open fun destroyAdView(adView: View) {}
 
     private fun releaseFrame() {
         adFrame?.let { frame ->
-            findAdView(frame, adViewClass)?.let(::destroyAdView)
+            NativeViewPopulate.clearAdFrame(frame)
             (frame.parent as? ViewGroup)?.removeView(frame)
-            frame.removeAllViews()
         }
         adFrame = null
-        frameActivity = null
+        frameContext = null
+        frameActivityRef = null
     }
 
     override fun onCleared() {
-        watchJob?.cancel()
+        requestId++
+        timeoutJob?.cancel()
         releaseFrame()
-        scope.cancel()
+        slotLifecycle.moveTo(Lifecycle.State.DESTROYED)
         super.onCleared()
     }
 
+    // endregion
+
+    /** Lifecycle owned by the ViewModel; never follows the activity into DESTROYED on rotation. */
+    private class SlotLifecycle : LifecycleOwner {
+        private val registry = LifecycleRegistry.createUnsafe(this).apply {
+            currentState = Lifecycle.State.CREATED
+        }
+        override val lifecycle: Lifecycle get() = registry
+
+        fun moveTo(state: Lifecycle.State) {
+            if (registry.currentState == Lifecycle.State.DESTROYED) return
+            registry.currentState = state
+        }
+    }
+
     private companion object {
-        const val POLL_INTERVAL_MS = 150L
         const val LOAD_TIMEOUT_MS = 20_000L
     }
 }

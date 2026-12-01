@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import com.google.firebase.analytics.FirebaseAnalytics
+import com.monetization.ikadplugin.ads.AdKeys
 import com.monetization.ikadplugin.subscription.SubscriptionConstant.isDebug
 
 object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
@@ -22,6 +23,7 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
     private const val EVENT_AD_REQUEST_MATCH = "ad_request_Loaded"
     private const val EVENT_AD_USER_EARN_REWARDED = "user_earn_rewarded_value"
     private const val EVENT_AD_SHOW = "ad_show"
+    private const val EVENT_AD_SHOW_FAIL = "ad_show_fail"
     private const val EVENT_AD_PAID_REVENUE = "ad_paid_revenue"
 
     private const val PARAM_AD_TYPE = "ad_type"
@@ -45,6 +47,25 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
     private var clickedAdIdReferenceName: String = ""
 
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * Debug toast that is safe from any thread. Paid events (native ads especially) arrive on a
+     * background thread, where Toast.makeText throws: that exception used to abort the paid-event
+     * handler, so the host's revenue listener never ran in debug builds.
+     */
+    private fun debugToast(context: Context, text: String) {
+        Log.d("IkAdSdk", text.replace('\n', ' '))
+        val appContext = context.applicationContext
+        mainHandler.post {
+            try {
+                Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Log.w("IkAdSdk", "Debug toast failed", e)
+            }
+        }
+    }
+
     fun init(application: Application) {
         if (isRegistered) return
         firebaseAnalytics = FirebaseAnalytics.getInstance(application)
@@ -61,16 +82,15 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
 
         clickStartTimeMillis = SystemClock.elapsedRealtime()
         waitingForAppResume = true
+        // The user is leaving the app because of an ad click: the next app foreground must
+        // not trigger an app open ad (accidental-click / invalid-traffic risk).
+        AdKeys.skipNextOpenAd = true
 
         clickedAdType = adType.firebaseName
         clickedAdIdReferenceName = adIdReferenceName
 
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_CLICK\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_CLICK\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_CLICK,
@@ -94,15 +114,11 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
 
         val durationSeconds = durationMillis / 1000
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_CLICK_RETURN_DURATION" +
+            debugToast(context, "$EVENT_AD_CLICK_RETURN_DURATION" +
                         "\nAd Type: ${clickedAdType}" +
                         "\nAd Ref: $clickedAdIdReferenceName" +
                         "\ndurationMillis: ${durationMillis}" +
-                        "\ndurationSeconds: ${durationSeconds}",
-                Toast.LENGTH_SHORT
-            ).show()
+                        "\ndurationSeconds: ${durationSeconds}")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_CLICK_RETURN_DURATION,
@@ -129,14 +145,10 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         adType: AdType,
         adIdReferenceName: String = ""
     ) {
-        reset()
-
+        // No reset() here: a background request failing must not erase an ad-click
+        // duration that is still being measured.
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_FAIL\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_FAIL\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_FAIL,
@@ -153,14 +165,8 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         adType: AdType,
         adIdReferenceName: String = ""
     ) {
-        reset()
-
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_CALLING\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_CALLING\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_CALLING,
@@ -179,11 +185,7 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
     ) {
 
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_DURATION\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_DURATION\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_DURATION,
@@ -201,11 +203,7 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         adIdReferenceName: String = ""
     ) {
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_MATCH\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_MATCH\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_MATCH,
@@ -224,17 +222,35 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
     ) {
 
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_SHOW\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_SHOW\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_SHOW,
                 Bundle().apply {
                     putString(PARAM_AD_TYPE, adType.firebaseName)
                     putString(PARAM_AD_ID_REF, adIdReferenceName)
+                }
+            )
+        }
+    }
+
+    /** Logged when a loaded full-screen ad fails to show (kept apart from request failures). */
+    fun adShowFail(
+        context: Context,
+        adType: AdType,
+        adIdReferenceName: String = "",
+        errorMessage: String = ""
+    ) {
+        Log.w("IkAdSdk", "$EVENT_AD_SHOW_FAIL [${adType.firebaseName}][$adIdReferenceName] $errorMessage")
+        if (isDebug) {
+            debugToast(context, "$EVENT_AD_SHOW_FAIL\nAd Type: ${adType.firebaseName}\nAd Ref: $adIdReferenceName")
+        } else {
+            firebaseAnalytics?.logEvent(
+                EVENT_AD_SHOW_FAIL,
+                Bundle().apply {
+                    putString(PARAM_AD_TYPE, adType.firebaseName)
+                    putString(PARAM_AD_ID_REF, adIdReferenceName)
+                    putString("message", errorMessage.take(100))
                 }
             )
         }
@@ -249,11 +265,7 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
     ) {
 
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_WARN\n[$adType][$stage][$placement] $message",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_WARN\n[$adType][$stage][$placement] $message")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_WARN,
@@ -275,13 +287,9 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         throwable: Throwable? = null,
         message: String
     ) {
-
+        Log.e("IkAdSdk", "[$adType][$stage][$placement] $message", throwable)
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_REQUEST_ERROR\n[$adType][$stage][$placement] $message ${throwable?.message}",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_REQUEST_ERROR\n[$adType][$stage][$placement] $message ${throwable?.message}")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_REQUEST_ERROR,
@@ -302,11 +310,7 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         rewardAmount: Int
     ) {
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_USER_EARN_REWARDED\nrewardType: ${rewardType}\nrewardAmount: $rewardAmount",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_USER_EARN_REWARDED\nrewardType: ${rewardType}\nrewardAmount: $rewardAmount")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_USER_EARN_REWARDED,
@@ -324,12 +328,8 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         logStandardAdImpression: Boolean
     ) {
         if (isDebug) {
-            Toast.makeText(
-                context,
-                "$EVENT_AD_PAID_REVENUE\nAd Type: ${event.adType.firebaseName}\nAd Ref: ${event.placement}" +
-                        "\nValue: ${event.value} ${event.currencyCode}\nSource: ${event.adSourceName}",
-                Toast.LENGTH_SHORT
-            ).show()
+            debugToast(context, "$EVENT_AD_PAID_REVENUE\nAd Type: ${event.adType.firebaseName}\nAd Ref: ${event.placement}" +
+                        "\nValue: ${event.value} ${event.currencyCode}\nSource: ${event.adSourceName}")
         } else {
             firebaseAnalytics?.logEvent(
                 EVENT_AD_PAID_REVENUE,
@@ -361,6 +361,15 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityResumed(activity: Activity) {
         logDurationIfNeeded(activity)
+        // If the app really went to the background after an ad click, the app open ad's
+        // onStart has already consumed this flag (process ON_START runs before resume). If the
+        // click only opened an overlay (e.g. Play's inline install sheet) the app never left,
+        // so clear the flag here instead of letting it skip a later, legitimate open ad.
+        // The ads SDK's own activities (AdActivity, Audience Network screens) run in this
+        // process right after a click: they are not the user coming back to the app.
+        val name = activity.javaClass.name
+        if (name.startsWith("com.google.android.gms.ads") || name.startsWith("com.facebook.ads")) return
+        AdKeys.skipNextOpenAd = false
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}

@@ -46,7 +46,7 @@ android {
     }
 }
 group = "com.github.Muhammadimrankhan"
-version = "0.1.32_meta"
+version = "0.1.33_meta"
 
 
 afterEvaluate {
@@ -56,7 +56,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.Muhammadimrankhan"
                 artifactId = "Monetization_IkAdSdk"
-                version = "0.1.32_meta"
+                version = "0.1.33_meta"
             }
         }
     }
@@ -67,9 +67,12 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("com.google.android.material:material:1.14.0")
     implementation("com.google.android.gms:play-services-ads:25.5.0")
-    implementation("androidx.lifecycle:lifecycle-process:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     implementation("androidx.compose.runtime:runtime:1.12.1")
     implementation("androidx.compose.ui:ui:1.12.1")
+    // Compose ad slots: viewModel() helpers and LocalLifecycleOwner (exposed to consumers).
+    api("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("com.android.billingclient:billing-ktx:9.1.0")
     //Text and Size-ing Libs
     implementation("com.intuit.sdp:sdp-android:1.1.1")

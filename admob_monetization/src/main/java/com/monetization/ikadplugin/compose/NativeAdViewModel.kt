@@ -1,17 +1,15 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
-import android.view.View
 import com.google.android.gms.ads.nativead.NativeAdView
-import com.monetization.ikadplugin.ads.NativeViewPopulate
 import com.monetization.ikadplugin.ads.native_ads.AdmobNativeAd
 
 /**
  * Owns the state and the cached ad view of one native placement, identified by [placementKey]
  * (e.g. `language_native`).
  *
- * Create one per placement — two placements sharing a ViewModel would share a single [state] and
- * fight over the same ad frame.
+ * Create one per placement (see [rememberNativeAdViewModel]): two slots sharing a ViewModel
+ * would share a single [state] and fight over the same ad frame.
  */
 class NativeAdViewModel(
     placementKey: String,
@@ -29,20 +27,20 @@ class NativeAdViewModel(
             requestKey = requestKey,
             activity = activity,
             allowed = canRequestInlineAd(activity, enable),
-        ) { adFrame ->
+        ) { adFrame, onResult ->
             AdmobNativeAd.getInstance().populateNativeAd(
                 adViewType = adViewType,
                 adIdNativeReference = placementKey,
-                context = activity,
+                // The frame's context follows the activity across rotations, so the inflated
+                // ad view never pins a destroyed activity.
+                context = adFrame.context,
                 enable = enable,
                 adFrame = adFrame,
                 loadNewAd = loadNewAd,
                 nativeCtaColorAdPosition = nativeCtaColorAdPosition,
+                lifecycleOwner = slotLifecycleOwner,
+                onResult = onResult,
             )
         }
-    }
-
-    override fun destroyAdView(adView: View) {
-        (adView as? NativeAdView)?.let(NativeViewPopulate::destroyNativeAdView)
     }
 }

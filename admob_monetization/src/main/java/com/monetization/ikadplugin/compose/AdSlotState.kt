@@ -3,10 +3,8 @@ package com.monetization.ikadplugin.compose
 import android.content.Context
 import android.view.View
 import android.view.ViewGroup
-import com.monetization.ikadplugin.ads.FirebaseValue
-import com.monetization.ikadplugin.consent_sdk.GoogleMobileAdsConsentManager
-import com.monetization.ikadplugin.internetController.InternetController
-import com.monetization.ikadplugin.pref.AdSharedPreference
+import com.monetization.ikadplugin.ads.AdGate
+import com.monetization.ikadplugin.ads.NativeShimmerEffect
 
 /**
  * What an inline (native / banner) ad slot is currently doing.
@@ -25,24 +23,17 @@ sealed interface AdSlotState {
 val AdSlotState.isVisible: Boolean
     get() = this is AdSlotState.Loading || this is AdSlotState.Loaded
 
-/**
- * The same conditions the ad classes check internally before requesting an inline ad. Kept here so
- * a ViewModel can decide to hide a slot without touching the ad layout at all.
- */
+/** The same conditions the ad classes check before requesting an inline ad. */
 internal fun canRequestInlineAd(context: Context, enable: Boolean): Boolean =
-    !FirebaseValue.ALL_ADS_OFF_ENABLE &&
-        GoogleMobileAdsConsentManager.getInstance(context).canRequestAds &&
-        enable &&
-        !AdSharedPreference.getInstance(context).isAppPurchased &&
-        InternetController.getInstance(context).isInternetConnected
+    enable && AdGate.canRequestAds(context)
 
 /**
- * The view of type [adViewClass] inside [root], or null while [root] still holds only the shimmer
- * placeholder. Finding one is how the ViewModels learn a load succeeded, without the ad classes
- * needing to expose callbacks.
+ * The real view of type [adViewClass] inside [root], or null when [root] only holds the shimmer
+ * placeholder (which reuses the native layout and therefore also contains a NativeAdView).
  */
 internal fun findAdView(root: View?, adViewClass: Class<*>): View? {
     if (root == null) return null
+    if (NativeShimmerEffect.isPlaceholder(root)) return null
     if (adViewClass.isInstance(root)) return root
     if (root !is ViewGroup) return null
     for (i in 0 until root.childCount) {

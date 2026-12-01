@@ -26,10 +26,11 @@ import com.monetization.ikadplugin.subscription.SubscriptionConstant.WEEKLY_SUBS
 import com.monetization.ikadplugin.subscription.SubscriptionConstant.YEARLY_SUBSCRIPTION_ID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -72,8 +73,9 @@ class SubscriptionHelper(
     private val _productListFlow = MutableStateFlow(SubscriptionModel())
     val productListFlow = _productListFlow.asStateFlow()
 
-    private val _appSubscribed: Channel<Boolean> = Channel()
-    val appSubscribed = _appSubscribed.receiveAsFlow()
+    // SharedFlow (not Channel) so every collector sees subscription changes.
+    private val _appSubscribed = MutableSharedFlow<Boolean>(replay = 1, extraBufferCapacity = 4)
+    val appSubscribed: Flow<Boolean> = _appSubscribed.asSharedFlow()
 
     private val isBillingClientDead: Boolean get() = !::subscriptionClient.isInitialized
     val isBillingClientReady: Boolean
@@ -89,6 +91,7 @@ class SubscriptionHelper(
             val offerToken = skuDetails.subscriptionOfferDetails
                 ?.firstOrNull()
                 ?.offerToken ?: return
+            com.monetization.ikadplugin.ads.AdKeys.skipNextOpenAd = true
             val responseCode = subscriptionClient.launchBillingFlow(
                 mActivity, BillingFlowParams.newBuilder().setProductDetailsParamsList(
                     listOf(
@@ -123,6 +126,7 @@ class SubscriptionHelper(
                     .setSubscriptionReplacementMode(BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.WITH_TIME_PRORATION)
                     .build()
             ).setProductDetailsParamsList(list).build()
+            com.monetization.ikadplugin.ads.AdKeys.skipNextOpenAd = true
             if (subscriptionClient.launchBillingFlow(
                     mActivity, flowParams
                 ).responseCode == BillingClient.BillingResponseCode.OK
@@ -130,7 +134,8 @@ class SubscriptionHelper(
 //                setAnalytics(mActivity, "subscription_plan_update_response ok")
                 Log.d("Sub", "purchaseProduct: Subscribe_update_clicked")
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 
@@ -247,7 +252,7 @@ class SubscriptionHelper(
                                 if (purchase.isAcknowledged) {
                                     setSubscribed(purchase)
                                     ioScope.launch {
-                                        _appSubscribed.send(true)
+                                        _appSubscribed.emit(true)
                                     }
                                 } else {
                                     acknowledgedPurchase(purchase)
@@ -257,7 +262,7 @@ class SubscriptionHelper(
                         }
                         resetAllPurchases()
                         ioScope.launch {
-                            _appSubscribed.send(false)
+                            _appSubscribed.emit(false)
                         }
                     }
 
@@ -291,13 +296,14 @@ class SubscriptionHelper(
                             if (purchase.isAcknowledged) {
                                 setSubscribed(purchase)
                                 ioScope.launch {
-                                    _appSubscribed.send(true)
+                                    _appSubscribed.emit(true)
                                 }
                             } else {
                                 acknowledgedPurchase(purchase)
                             }
-                        } catch (_: Exception) {
-                        }
+                        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
+        }
                         break
                     }
                 }
@@ -343,7 +349,7 @@ class SubscriptionHelper(
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
                 setSubscribed(purchase)
                 ioScope.launch {
-                    _appSubscribed.send(true)
+                    _appSubscribed.emit(true)
                 }
             }
         }
@@ -393,7 +399,8 @@ class SubscriptionHelper(
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 
@@ -410,7 +417,8 @@ class SubscriptionHelper(
                     context.startActivity(it)
                 }
             }
-        } catch (ignored: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 }

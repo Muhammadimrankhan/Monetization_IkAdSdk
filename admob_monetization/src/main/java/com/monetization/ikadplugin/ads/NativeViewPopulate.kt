@@ -17,8 +17,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.toColorInt
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import java.lang.ref.WeakReference
 import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.nativead.MediaView
 import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdView
@@ -47,7 +50,8 @@ object NativeViewPopulate {
                         }
                         child.adjustViewBounds = true
                         child.scaleType = ImageView.ScaleType.CENTER_CROP
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        AdGate.logWarn("Native media scale failed", e)
                     }
                 }
 
@@ -145,20 +149,70 @@ object NativeViewPopulate {
         return null
     }
 
-    /** Destroys the [NativeAd] shown in [adView] (if any) and the view itself. Safe to call twice. */
+    /**
+     * Destroys the [NativeAd] shown in [adView] (if any) and the view itself, and removes the
+     * screen-lifecycle observer that was waiting to do it. Safe to call twice.
+     */
     internal fun destroyNativeAdView(adView: NativeAdView) {
         try {
+            (adView.getTag(R.id.ik_native_observer) as? Detachable)?.detach()
+            adView.setTag(R.id.ik_native_observer, null)
             (adView.getTag(R.id.ik_native_ad) as? NativeAd)?.destroy()
             adView.setTag(R.id.ik_native_ad, null)
             adView.destroy()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Native ad view destroy failed", e)
         }
     }
 
-    /** Destroys every native ad inside [root]. Call before removing an ad frame's children. */
+    /** A screen-lifecycle observer stored on an ad view's tag that can unregister itself. */
+    internal interface Detachable {
+        fun detach()
+    }
+
+    /**
+     * Destroys a banner [AdView] and removes its screen observer. Does not remove it from its
+     * parent (callers clearing a frame remove all children afterwards). Safe to call twice.
+     */
+    internal fun destroyBannerView(adView: AdView) {
+        try {
+            (adView.getTag(R.id.ik_native_observer) as? Detachable)?.detach()
+            adView.setTag(R.id.ik_native_observer, null)
+            adView.destroy()
+        } catch (e: Exception) {
+            AdGate.logWarn("Banner view destroy failed", e)
+        }
+    }
+
+    /** Lifecycle observer that destroys one native ad view, and can remove itself. */
+    private class ScreenObserver(
+        private val lifecycle: Lifecycle,
+        adView: NativeAdView
+    ) : DefaultLifecycleObserver, Detachable {
+        private val adViewRef = WeakReference(adView)
+
+        override fun onDestroy(owner: LifecycleOwner) {
+            adViewRef.get()?.let { destroyNativeAdView(it) }
+            detach()
+        }
+
+        override fun detach() {
+            try {
+                lifecycle.removeObserver(this)
+            } catch (e: Exception) {
+                AdGate.logWarn("Native ad observer remove failed", e)
+            }
+        }
+    }
+
+    /**
+     * Destroys every native ad and banner inside [root]. Call before removing an ad frame's
+     * children.
+     */
     internal fun destroyNativeAdsIn(root: View?) {
         when (root) {
             is NativeAdView -> destroyNativeAdView(root)
+            is AdView -> destroyBannerView(root)
             is ViewGroup -> for (i in 0 until root.childCount) {
                 destroyNativeAdsIn(root.getChildAt(i))
             }
@@ -171,14 +225,25 @@ object NativeViewPopulate {
         frame.removeAllViews()
     }
 
-    /** Destroys [adView]'s ad when the screen it is shown on is destroyed. */
-    private fun destroyWithScreen(context: Context, adView: NativeAdView) {
-        val owner = context.findActivity() as? LifecycleOwner ?: return
-        owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onDestroy(owner: LifecycleOwner) {
-                destroyNativeAdView(adView)
-            }
-        })
+    /**
+     * Destroys [adView]'s ad when [lifecycleOwner] (or, when null, the activity of [context]) is
+     * destroyed. Pass a Fragment's viewLifecycleOwner so the ad dies with the fragment's view.
+     * The observer removes itself when the ad view is destroyed earlier, so observers no longer
+     * pile up in single-activity apps.
+     */
+    private fun destroyWithScreen(
+        context: Context, adView: NativeAdView, lifecycleOwner: LifecycleOwner?
+    ) {
+        val owner = lifecycleOwner ?: context.findActivity() as? LifecycleOwner ?: return
+        val lifecycle = owner.lifecycle
+        if (lifecycle.currentState == Lifecycle.State.DESTROYED) {
+            // The screen is already gone: nothing will ever show this ad.
+            destroyNativeAdView(adView)
+            return
+        }
+        val observer = ScreenObserver(lifecycle, adView)
+        adView.setTag(R.id.ik_native_observer, observer)
+        lifecycle.addObserver(observer)
     }
 
     fun addLargeNativeView(
@@ -186,17 +251,13 @@ object NativeViewPopulate {
         adFrame: LinearLayout,
         ad: NativeAd,
         adViewType: Int,
-        nativeCtaColorAdPosition: Int = -1
+        nativeCtaColorAdPosition: Int = -1,
+        lifecycleOwner: LifecycleOwner? = null
     ) {
         val adView = getNativeAdLayout(
             adViewType, context
         )
-        try {
-            adView.parent?.let { pt ->
-                (pt as ViewGroup).removeAllViews()
-            }
-        } catch (_: Exception) {
-        }
+        (adView.parent as? ViewGroup)?.removeView(adView)
 
         val bg = adView.findViewById<LinearLayout>(R.id.bg_native)
         if (FirebaseValue.darkTheme) {
@@ -239,10 +300,11 @@ object NativeViewPopulate {
         try {
             destroyNativeAdsIn(adFrame)
             adFrame.removeAllViews()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Native ad frame clear failed", e)
         }
         adFrame.addView(adView)
-        destroyWithScreen(context, nativeAdView)
+        destroyWithScreen(context, nativeAdView, lifecycleOwner)
     }
 
     fun getAdSize(activity: Activity): AdSize {

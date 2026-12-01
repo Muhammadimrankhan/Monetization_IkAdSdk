@@ -23,7 +23,8 @@ import com.monetization.ikadplugin.ads_duration_tracker.AdClickDurationTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdRevenueTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdType
 import com.monetization.ikadplugin.firebase_value_fetch.FetchConfig
-import com.monetization.ikadplugin.internetController.InternetController
+import com.monetization.ikadplugin.ads.AdGate
+import com.monetization.ikadplugin.consent_sdk.GoogleMobileAdsConsentManager
 import com.monetization.ikadplugin.network_instance.IkAdSdk.getCurrentActivity
 import com.monetization.ikadplugin.pref.AdSharedPreference
 import java.util.Date
@@ -70,7 +71,8 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
     ) {
         this.adRef = adRef
         this.openAdControllerListener = openAdControllerListener
-        this.appContext = context
+        // Application context only: this singleton outlives every activity.
+        this.appContext = context.applicationContext
         this.openAdEnable = openAdEnable
         if (!isObserverRegistered) {
             runCatching {
@@ -132,6 +134,15 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
         val ctx = appContext ?: return
         try {
             AdKeys.IS_APP_PAUSE = false
+            if (AdKeys.skipNextOpenAd) {
+                // Returning from an ad click (Play Store / browser) or a billing / share flow:
+                // showing another ad here is an accidental-click risk, so skip this one time.
+                AdKeys.skipNextOpenAd = false
+                AdKeys.isPermissionCheck = false
+                Log.d("IkAdSdk", "App open ad skipped once: returning from an ad click / billing")
+                mainHandler.postDelayed({ fetchAd() }, ON_START_SHOW_DELAY)
+                return
+            }
             if (!AdKeys.isPermissionCheck && AdKeys.canShowOpenAd && !AdSharedPreference.getInstance(
                     ctx
                 ).isAppPurchased && openAdEnable
@@ -168,10 +179,9 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
     private fun fetchAd() {
 
         val ctx = appContext ?: return
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || isAdAvailable || !InternetController.getInstance(
-                ctx
-            ).isInternetConnected || AdSharedPreference.getInstance(ctx).isAppPurchased || AdKeys.IS_APP_PAUSE
-        ) {
+        // AdGate also checks UMP consent: initOpenAd() is usually called from Application,
+        // so the first onStart can arrive before the consent form has finished.
+        if (isAdAvailable || !AdGate.canRequestAds(ctx) || AdKeys.IS_APP_PAUSE) {
             return
         }
         if (!canRequestAd) {
@@ -224,6 +234,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
     private fun hideProgress() {
         try {
             adLoadingDialog?.dismissAlertDialog()
+            adLoadingDialog = null
         } catch (e: Exception) {
             val ctx = appContext ?: return
             AdClickDurationTracker.warn(
@@ -361,8 +372,8 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
 
             override fun onAdFailedToShowFullScreenContent(p0: AdError) {
                 super.onAdFailedToShowFullScreenContent(p0)
-                AdClickDurationTracker.adRequestFail(
-                    mContext, adType = AdType.APP_OPEN, adIdReferenceName = adRef
+                AdClickDurationTracker.adShowFail(
+                    mContext, AdType.APP_OPEN, adRef, p0.message
                 )
                 hideProgress()
                 mAppOpenAd = null
@@ -372,10 +383,26 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
                 callback.invoke()
             }
         }
-        AdClickDurationTracker.adShow(
-            mContext, adType = AdType.APP_OPEN, adIdReferenceName = adRef
-        )
-        appOpenAd.show(mContext)
+        try {
+            appOpenAd.show(mContext)
+            AdClickDurationTracker.adShow(
+                mContext, adType = AdType.APP_OPEN, adIdReferenceName = adRef
+            )
+        } catch (e: Exception) {
+            // Without this a throwing show() left isOpenAdShowPending = true and no open ad
+            // was ever shown again for the rest of the process.
+            AdClickDurationTracker.error(
+                mContext,
+                adType = "APP_OPEN",
+                stage = "SHOW",
+                placement = adRef,
+                throwable = e,
+                message = "App open ad show failed."
+            )
+            mAppOpenAd = null
+            AdKeys.isShowingOpenAd = false
+            abortOpenAdShow(callback)
+        }
     }
 
     /**
@@ -387,7 +414,9 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
         if (AdKeys.isShowingOpenAd || FirebaseValue.IS_INTER_SHOWING) {
             return false
         }
-        if (AdSharedPreference.getInstance(ctx).isAppPurchased) {
+        if (FirebaseValue.ALL_ADS_OFF_ENABLE || AdSharedPreference.getInstance(ctx).isAppPurchased ||
+            !GoogleMobileAdsConsentManager.getInstance(ctx).canRequestAds
+        ) {
             return false
         }
         if (!wasLoadTimeLessThanNHoursAgo()) {

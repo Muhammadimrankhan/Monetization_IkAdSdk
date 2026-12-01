@@ -2,4 +2,10 @@
 <resources>
     <!-- Tag key: the NativeAd shown in a NativeAdView, so it can be destroyed with its view. -->
     <item name="ik_native_ad" type="id" />
+    <!-- Tag key: the lifecycle observer that destroys a NativeAdView with its screen. -->
+    <item name="ik_native_observer" type="id" />
+    <!-- Tag key on an ad frame: token of the request currently allowed to fill that frame. -->
+    <item name="ik_ad_request" type="id" />
+    <!-- Tag key on a shimmer placeholder, so load detection can ignore it. -->
+    <item name="ik_ad_placeholder" type="id" />
 </resources>

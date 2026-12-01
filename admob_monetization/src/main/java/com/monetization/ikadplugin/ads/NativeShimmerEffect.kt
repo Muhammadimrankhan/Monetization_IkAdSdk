@@ -26,22 +26,49 @@ object NativeShimmerEffect {
         setShimmerColorOnView(displayAdsLayoutPosition, context, shimmerNewView)
         val shimmerContainer = LayoutInflater.from(context)
             .inflate(R.layout.shimmer_layout, null) as ShimmerFrameLayout
-        try {
-            shimmerContainer.parent?.let { parent ->
-                (parent as ViewGroup).removeAllViews()
-            }
-        } catch (_: Exception) {
-        }
+        // The shimmer reuses the real native layout (it contains a NativeAdView); mark it so
+        // load detection never mistakes the placeholder for a loaded ad.
+        shimmerContainer.setTag(R.id.ik_ad_placeholder, true)
         adFrame.visibility = View.VISIBLE
         try {
             NativeViewPopulate.clearAdFrame(adFrame)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Shimmer frame clear failed", e)
         }
         shimmerContainer.addView(
             shimmerNewView
         )
         adFrame.addView(shimmerContainer)
     }
+
+    /**
+     * Banner-shaped placeholder (50dp, or 250dp for a rectangle banner) so the screen does not
+     * jump when the real banner replaces a native-sized shimmer.
+     */
+    fun addBannerShimmerLayout(adFrame: LinearLayout, context: Context, isRectangleBanner: Boolean) {
+        val shimmerContainer = LayoutInflater.from(context)
+            .inflate(R.layout.shimmer_layout, null) as ShimmerFrameLayout
+        shimmerContainer.setTag(R.id.ik_ad_placeholder, true)
+        val heightDp = if (isRectangleBanner) 250 else 50
+        val block = View(context).apply {
+            setBackgroundColor(ContextCompat.getColor(context, R.color.shimmer))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (heightDp * context.resources.displayMetrics.density).toInt()
+            )
+        }
+        shimmerContainer.addView(block)
+        adFrame.visibility = View.VISIBLE
+        try {
+            NativeViewPopulate.clearAdFrame(adFrame)
+        } catch (e: Exception) {
+            AdGate.logWarn("Shimmer frame clear failed", e)
+        }
+        adFrame.addView(shimmerContainer)
+    }
+
+    /** True when [view] is (or sits inside) a loading placeholder added by this object. */
+    internal fun isPlaceholder(view: View): Boolean = view.getTag(R.id.ik_ad_placeholder) == true
 
     private fun setShimmerColorOnView(
         adViewType: Int, context: Context, shimmerNewView: View
@@ -72,7 +99,8 @@ object NativeShimmerEffect {
             icon.setBackgroundColor(shimmerColor)
             textLayout.setBackgroundColor(shimmerColor)
             adText.setBackgroundColor(shimmerColor)
-        } catch (ignore: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Shimmer colouring failed", e)
         }
     }
 }

@@ -20,10 +20,11 @@ import com.monetization.ikadplugin.pref.AdSharedPreference
 import com.monetization.ikadplugin.subscription.SubscriptionConstant.PRODUCT_ID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -59,8 +60,10 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
     private val _productPriceFlow = MutableStateFlow(PurchasePriceModel())
     val productPriceFlow = _productPriceFlow.asStateFlow()
 
-    private val _appPurchased: Channel<Boolean> = Channel()
-    val appPurchased = _appPurchased.receiveAsFlow()
+    // SharedFlow (not Channel): every collector (each ad slot) must see a purchase, and a
+    // collector that starts later still gets the latest state.
+    private val _appPurchased = MutableSharedFlow<Boolean>(replay = 1, extraBufferCapacity = 4)
+    val appPurchased: Flow<Boolean> = _appPurchased.asSharedFlow()
 
     private var purchaseSku: ProductDetails? = null
 
@@ -107,10 +110,12 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
                             }
                         }
                     }
-                } catch (_: Exception) {
-                }
+                } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
+        }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 
@@ -156,6 +161,8 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
             )
             val billingFlowParams =
                 BillingFlowParams.newBuilder().setProductDetailsParamsList(list).build()
+            // Returning from the Play billing sheet must not trigger an app open ad.
+            com.monetization.ikadplugin.ads.AdKeys.skipNextOpenAd = true
             billingClient.launchBillingFlow(context, billingFlowParams)
         }
     }
@@ -197,7 +204,8 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
                     }
 
                 })
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 
@@ -205,7 +213,7 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
         val context = requireContext()
         AdSharedPreference.getInstance(context).appAdPurchased = false
         CoroutineScope(Dispatchers.IO).launch {
-            _appPurchased.send(false)
+            _appPurchased.emit(false)
         }
     }
 
@@ -213,7 +221,7 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
         val context = requireContext()
         AdSharedPreference.getInstance(context).appAdPurchased = true
         CoroutineScope(Dispatchers.IO).launch {
-            _appPurchased.send(true)
+            _appPurchased.emit(true)
         }
     }
 
@@ -255,7 +263,8 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
                     appPurchased()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 
@@ -274,7 +283,8 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
              .build()
             }
             setupConnection()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 //    .enablePendingPurchases(PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
@@ -301,7 +311,8 @@ class ProductsPurchaseHelper : PurchasesUpdatedListener {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("IkAdSdk", "Ignored exception", e)
         }
     }
 }

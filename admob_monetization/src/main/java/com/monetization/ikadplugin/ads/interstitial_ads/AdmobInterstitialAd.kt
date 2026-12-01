@@ -1,28 +1,39 @@
 package com.monetization.ikadplugin.ads.interstitial_ads
 
 import android.app.Activity
+import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import androidx.appcompat.app.AppCompatActivity
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.AdKeys
-import com.monetization.ikadplugin.ads.AdKeys.iapScreenShow
 import com.monetization.ikadplugin.ads.AdLoadingDialog
 import com.monetization.ikadplugin.ads.FirebaseValue
 import com.monetization.ikadplugin.ads_duration_tracker.AdClickDurationTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdRevenueTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdType
-import com.monetization.ikadplugin.consent_sdk.GoogleMobileAdsConsentManager
 import com.monetization.ikadplugin.firebase_value_fetch.FetchConfig
-import com.monetization.ikadplugin.internetController.InternetController
-import com.monetization.ikadplugin.pref.AdSharedPreference
+import java.lang.ref.WeakReference
 
+/**
+ * Interstitial controller (XML and Compose share this singleton).
+ *
+ * Flow guarantees since 0.1.33:
+ * - Every public show call ends in exactly one [InterstitialControllerListener.onAdClosed].
+ * - The splash flow always ends within [FirebaseValue.SPLASH_TIME] seconds, even when a
+ *   preload is already in flight, and an ad that loads after the splash gave up is only
+ *   cached, never shown late.
+ * - A tap while an ad is on its way (dialog showing / ad on screen) is ignored instead of
+ *   showing the same ad twice.
+ * - Every request checks consent and the remote kill switch; every show re-checks purchase,
+ *   app foreground state and that the activity is still alive.
+ */
 class AdmobInterstitialAd {
 
     companion object {
@@ -30,55 +41,76 @@ class AdmobInterstitialAd {
         @Volatile
         private var instance: AdmobInterstitialAd? = null
 
-        fun getInstance(
-        ): AdmobInterstitialAd {
-
+        fun getInstance(): AdmobInterstitialAd {
             return instance ?: synchronized(this) {
-                instance ?: AdmobInterstitialAd(
-                ).also { instance = it }
+                instance ?: AdmobInterstitialAd().also { instance = it }
             }
         }
+
+        private const val ON_DEMAND_TIMEOUT_MILLIS = 6000L
+        private const val LOADING_DIALOG_MILLIS = 1000L
+        private const val STALE_LOAD_MILLIS = 60_000L
+        private const val STALE_SHOW_MILLIS = 30_000L
+        private const val DEFAULT_SPLASH_SECONDS = 13L
     }
 
     private val handlerAd: Handler = Handler(Looper.getMainLooper())
-    private var isExitAppCall = false
-    private var canRequestAd = true
+
+    // Cached ad
     private var admobInterAd: InterstitialAd? = null
-    private var mInterstitialControllerListener: InterstitialControllerListener? = null
-    private var isHandlerRunning = false
+    private var adLoadedAt = 0L
     private var adIdReference = ""
-    private var isHandlerRunningInstant = false
+
+    // In-flight request
+    private var isLoading = false
+    private var loadStartedAt = 0L
+
+    // Current flow
+    private var mInterstitialControllerListener: InterstitialControllerListener? = null
     private var canDispatchTerminalCallback = false
+    private var activityRef: WeakReference<Activity>? = null
+    private var adLoadingDialog: AdLoadingDialog? = null
+
+    // Splash flow
+    private var isHandlerRunning = false
+    private var isSplashWaiting = false
+    private var isPauseDone = false
+
+    // On-demand flow (dialog up while the ad loads)
+    private var isHandlerRunningInstant = false
+    private var pendingShowPlacement: String? = null
+
+    // Show in progress (between the show decision and dismiss)
+    private var isShowInProgress = false
+    private var showStartedAt = 0L
+
+    @Suppress("unused")
+    private var isExitAppCall = false
+
     private val runnableInstant = Runnable {
-        if (mInterstitialControllerListener != null && isHandlerRunningInstant) {
-            canRequestAd = true
-            adLoadingDialog?.dismissAlertDialog()
+        if (isHandlerRunningInstant) {
             isHandlerRunningInstant = false
+            pendingShowPlacement = null
+            dismissLoading()
             notifyAdClosedOnce()
         }
     }
 
-    private fun startHandlerInstant() {
-        isHandlerRunningInstant = true
-        handlerAd.postDelayed(runnableInstant, 6000)
-    }
-
     private val runnable = Runnable {
-        if (mInterstitialControllerListener != null && isHandlerRunning) {
-            adLoadingDialog?.dismissAlertDialog()
+        if (isHandlerRunning) {
             isHandlerRunning = false
-            canRequestAd = true
+            isSplashWaiting = false
+            dismissLoading()
             notifyAdClosedOnce()
-            activity?.let {
+            currentActivity()?.let {
                 AdClickDurationTracker.adRequestDurationEnd(
                     it, adType = AdType.INTERSTITIAL, adIdReferenceName = "Splash"
                 )
             }
-
         }
     }
-    private var adLoadingDialog: AdLoadingDialog? = null
-    private var isPauseDone = false
+
+    // region terminal callback
 
     private fun markTerminalPending() {
         canDispatchTerminalCallback = true
@@ -90,74 +122,105 @@ class AdmobInterstitialAd {
         mInterstitialControllerListener?.onAdClosed()
     }
 
+    private fun closeHandler(delay: Long) {
+        handlerAd.postDelayed({ notifyAdClosedOnce() }, delay)
+    }
+
+    // endregion
+
+    // region state helpers
+
+    private fun currentActivity(): Activity? = activityRef?.get()?.takeIf { AdGate.isAlive(it) }
+
+    private fun getReadyAd(): InterstitialAd? {
+        val ad = admobInterAd ?: return null
+        if (!AdGate.isFresh(adLoadedAt)) {
+            // Interstitials must be shown within an hour of loading.
+            admobInterAd = null
+            adLoadedAt = 0L
+            return null
+        }
+        return ad
+    }
+
+    private fun isLoadInFlight(): Boolean {
+        return isLoading && AdGate.now() - loadStartedAt < STALE_LOAD_MILLIS
+    }
+
+    private fun isBusy(): Boolean {
+        if (isHandlerRunningInstant || FirebaseValue.IS_INTER_SHOWING) return true
+        return isShowInProgress && AdGate.now() - showStartedAt < STALE_SHOW_MILLIS
+    }
+
+    private fun splashTimeoutMillis(): Long {
+        val seconds = if (FirebaseValue.SPLASH_TIME > 0) FirebaseValue.SPLASH_TIME else DEFAULT_SPLASH_SECONDS
+        return seconds * 1000L
+    }
+
+    private fun loadingProgress(activity: Activity) {
+        dismissLoading()
+        adLoadingDialog = AdLoadingDialog(activity).also { it.showAlertDialog() }
+    }
+
+    private fun dismissLoading() {
+        adLoadingDialog?.dismissAlertDialog()
+        adLoadingDialog = null
+    }
+
+    // endregion
+
+    // region splash
+
     fun resetSplash() {
         isExitAppCall = false
         mInterstitialControllerListener = null
         isPauseDone = false
-        isHandlerRunning = false
+        isSplashWaiting = false
+        removeCallBacks()
     }
 
-    fun hasAd(): Boolean {
-        return (admobInterAd != null)
-    }
+    fun hasAd(): Boolean = getReadyAd() != null
 
     fun pauseAd() {
         isPauseDone = true
         removeCallBacks()
     }
 
-    private var activity: Activity? = null
-    private fun startHandler() {
-        if (!isHandlerRunning) {
-            isHandlerRunning = true
-            handlerAd.postDelayed(runnable, 13000)
-        }
-    }
-
+    /** Stops the splash timeout. */
     fun removeCallBacks() {
-        try {
-            isHandlerRunning = false
-            handlerAd.removeCallbacks(runnable)
-        } catch (_: Exception) {
-        }
+        isHandlerRunning = false
+        handlerAd.removeCallbacks(runnable)
     }
-
-    private fun closeHandler(delay: Long) {
-        handlerAd.postDelayed(
-            {
-                notifyAdClosedOnce()
-            }, delay
-        )
-    }
-
 
     fun onDestroy() {
         removeCallBacks()
+        isSplashWaiting = false
+        dismissLoading()
     }
 
+    private fun startHandler() {
+        removeCallBacks()
+        isHandlerRunning = true
+        handlerAd.postDelayed(runnable, splashTimeoutMillis())
+    }
 
-    fun resumeAd(
-        activity: Activity, enable: Boolean
-    ) {
-        if (isPauseDone && !FirebaseValue.IS_INTER_SHOWING) {
-            isPauseDone = false
-            if (!isHandlerRunning) {
-                handlerAd.postDelayed({
-                    try {
-                        showSplashInterstitial(activity, enable)
-                    } catch (ignored: Exception) {
-                    }
-                }, 1000)
+    fun resumeAd(activity: Activity, enable: Boolean) {
+        if (!isPauseDone || FirebaseValue.IS_INTER_SHOWING) return
+        isPauseDone = false
+        // Only the splash flow resumes; a plain resume after the splash finished never shows an ad.
+        if (!isSplashWaiting) return
+        activityRef = WeakReference(activity)
+        when {
+            getReadyAd() != null -> handlerAd.postDelayed({
+                showSplashInterstitial(activity, enable)
+            }, LOADING_DIALOG_MILLIS)
+
+            isLoadInFlight() -> startHandler()
+            else -> {
+                isSplashWaiting = false
+                notifyAdClosedOnce()
             }
-//            else {
-//                removeCallBacks()
-//                 closeHandler(1000)
-//            }
         }
-//        else {
-//                removeCallBacks()
-//                closeHandler(1000)
-//        }
     }
 
     fun initAdMobSplash(
@@ -168,418 +231,250 @@ class AdmobInterstitialAd {
     ) {
         mInterstitialControllerListener = interstitialControllerListener
         markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(context).canRequestAds || !enable || !InternetController.getInstance(
-                context
-            ).isInternetConnected || AdSharedPreference.getInstance(context).isAppPurchased
-        ) {
+        if (!enable || !AdGate.canRequestAds(context)) {
+            isSplashWaiting = false
             closeHandler(1000)
             return
         }
         isExitAppCall = false
         isPauseDone = false
-        isHandlerRunning = false
-        activity = context
-        loadAdForSplash(adId, context)
+        activityRef = WeakReference(context)
+        adIdReference = adId
+        isSplashWaiting = true
 
+        if (getReadyAd() != null) {
+            interstitialControllerListener.onAdLoaded()
+            showSplashInterstitial(context, true)
+            return
+        }
+        // The timeout starts before anything else, so the splash always ends even when the
+        // request below is skipped because another load is already in flight.
+        startHandler()
+        requestAd(adId, context, onDemand = false)
     }
 
-    private fun loadAdForSplash(
-        adIdReferenceName: String, context: Activity
-    ) {
+    /** Called when a request finishes while the splash may be waiting for it. */
+    private fun onSplashAdAvailable() {
+        if (!isSplashWaiting) return // splash already gave up: keep the ad cached, never show it late
+        if (isPauseDone) return // resumeAd() shows it
+        val activity = currentActivity()
+        if (activity == null) {
+            isSplashWaiting = false
+            removeCallBacks()
+            notifyAdClosedOnce()
+            return
+        }
+        mInterstitialControllerListener?.onAdLoaded()
+        showSplashInterstitial(activity, true)
+    }
+
+    private fun onSplashAdFailed() {
+        if (!isSplashWaiting || isPauseDone) return
+        isSplashWaiting = false
+        removeCallBacks()
+        notifyAdClosedOnce()
+    }
+
+    fun showSplashInterstitial(activity: Activity, enable: Boolean) {
+        removeCallBacks()
+        isSplashWaiting = false
+        if (isPauseDone || !enable || isBusy() || !AdGate.canShowCachedFullScreen(activity)) {
+            notifyAdClosedOnce()
+            return
+        }
+        if (getReadyAd() == null) {
+            notifyAdClosedOnce()
+            return
+        }
+        activityRef = WeakReference(activity)
+        isShowInProgress = true
+        showStartedAt = AdGate.now()
+        loadingProgress(activity)
+        handlerAd.postDelayed({ showFullScreen(activity, adIdReference) }, LOADING_DIALOG_MILLIS)
+    }
+
+    // endregion
+
+    // region requests
+
+    /**
+     * Single request path.
+     * @param onDemand true when the user is waiting for this ad: a loading dialog and a
+     * [ON_DEMAND_TIMEOUT_MILLIS] timeout are shown, and the ad is shown as soon as it loads.
+     * If a request is already in flight the flow attaches to it instead of being dropped.
+     */
+    private fun requestAd(placement: String, context: Context, onDemand: Boolean) {
         try {
-            if (InternetController.getInstance(context).isInternetConnected) {
-                if (admobInterAd != null) {
-                    mInterstitialControllerListener?.onAdLoaded()
-                    showSplashInterstitial(context, true)
-                } else {
-                    if (!canRequestAd) {
-                        return
-                    }
-                    canRequestAd = false
-                    adIdReference = adIdReferenceName
-                    if (!isHandlerRunning) {
-                        startHandler()
-                    }
-                    AdClickDurationTracker.adRequestCalling(
-                        context, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReferenceName
-                    )
-
-                    val adId = FetchConfig.getInterstitialId(adIdReferenceName)
-                    InterstitialAd.load(
-                        context,
-                        adId,
-                        AdRequest.Builder().build(),
-                        object : InterstitialAdLoadCallback() {
-                            override fun onAdLoaded(p0: InterstitialAd) {
-                                super.onAdLoaded(p0)
-                                canRequestAd = true
-                                admobInterAd = p0
-                                adIdReference = adIdReferenceName
-                                mInterstitialControllerListener?.onAdLoaded()
-                                if (FirebaseValue.SPLASH_INTERSTITIAL_CALL_ENABLE) {
-                                    if (isHandlerRunning) {
-                                        showSplashInterstitial(
-                                            context, true
-                                        )
-                                    }
-                                } else {
-                                    showSplashInterstitial(
-                                        context, true
-                                    )
-                                }
-                                AdClickDurationTracker.adRequestMatch(
-                                    context,
-                                    adType = AdType.INTERSTITIAL,
-                                    adIdReferenceName = adIdReferenceName
-                                )
-                            }
-
-                            override fun onAdFailedToLoad(p0: LoadAdError) {
-                                super.onAdFailedToLoad(p0)
-                                canRequestAd = true
-                                if (isHandlerRunning) {
-                                    removeCallBacks()
-                                    notifyAdClosedOnce()
-
-                                }
-                                AdClickDurationTracker.adRequestFail(
-                                    context,
-                                    adType = AdType.INTERSTITIAL,
-                                    adIdReferenceName = adIdReferenceName
-                                )
-
-                            }
-                        })
+            if (!AdGate.canRequestAds(context)) {
+                if (onDemand) {
+                    dismissLoading()
+                    isShowInProgress = false
+                    notifyAdClosedOnce()
                 }
-            } else {
-                closeHandler(1000)
+                return
             }
+            if (onDemand) startOnDemandWait(context as? Activity, placement)
+
+            if (getReadyAd() != null) {
+                if (onDemand) deliverOnDemand()
+                return
+            }
+            if (isLoadInFlight()) return // its callback serves this flow too
+
+            isLoading = true
+            loadStartedAt = AdGate.now()
+            AdClickDurationTracker.adRequestCalling(
+                context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+            )
+            InterstitialAd.load(
+                context,
+                FetchConfig.getInterstitialId(placement),
+                AdRequest.Builder().build(),
+                object : InterstitialAdLoadCallback() {
+                    override fun onAdLoaded(p0: InterstitialAd) {
+                        isLoading = false
+                        admobInterAd = p0
+                        adLoadedAt = AdGate.now()
+                        adIdReference = placement
+                        AdClickDurationTracker.adRequestMatch(
+                            context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                        )
+                        onSplashAdAvailable()
+                        if (pendingShowPlacement != null && isHandlerRunningInstant) {
+                            deliverOnDemand()
+                        }
+                    }
+
+                    override fun onAdFailedToLoad(p0: LoadAdError) {
+                        isLoading = false
+                        AdClickDurationTracker.adRequestFail(
+                            context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                        )
+                        onSplashAdFailed()
+                        if (isHandlerRunningInstant) {
+                            removeCallBacksInstant()
+                            dismissLoading()
+                            notifyAdClosedOnce()
+                        }
+                    }
+                })
         } catch (e: Exception) {
+            isLoading = false
             AdClickDurationTracker.error(
                 context,
                 adType = "INTERSTITIAL",
-                stage = "SPLASH_LOAD",
-                placement = adIdReferenceName,
+                stage = "LOAD",
+                placement = placement,
                 throwable = e,
-                message = "Splash interstitial load flow failed."
+                message = "Interstitial load flow failed."
             )
-            closeHandler(1000)
+            onSplashAdFailed()
+            if (isHandlerRunningInstant || onDemand) {
+                removeCallBacksInstant()
+                dismissLoading()
+                isShowInProgress = false
+                notifyAdClosedOnce()
+            }
         }
     }
 
-
-    fun showSplashInterstitial(
-        activity: Activity, enable: Boolean
-    ) {
-        if (isHandlerRunning) {
-            removeCallBacks()
-        }
-        if (isPauseDone || AdSharedPreference.getInstance(activity).isAppPurchased || !enable || (admobInterAd == null && !InternetController.getInstance(
-                activity
-            ).isInternetConnected) || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            notifyAdClosedOnce()
-        } else if (admobInterAd != null) {
+    private fun startOnDemandWait(activity: Activity?, placement: String) {
+        if (isHandlerRunningInstant) return
+        pendingShowPlacement = placement
+        isHandlerRunningInstant = true
+        handlerAd.postDelayed(runnableInstant, ON_DEMAND_TIMEOUT_MILLIS)
+        if (activity != null) {
+            activityRef = WeakReference(activity)
             loadingProgress(activity)
-            handlerAd.postDelayed({
-                try {
-                    setAdmobFullScreen(activity, true, "")
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }, 1000)
-        } else {
+        }
+    }
+
+    private fun deliverOnDemand() {
+        val placement = pendingShowPlacement ?: return
+        removeCallBacksInstant()
+        val activity = currentActivity()
+        if (activity == null) {
+            dismissLoading()
             notifyAdClosedOnce()
+            return
         }
+        isShowInProgress = true
+        showStartedAt = AdGate.now()
+        showFullScreen(activity, placement)
     }
 
-
-    private fun showAdmobAd(activity: Activity) {
-        try {
-            if (admobInterAd != null && !AdKeys.IS_APP_PAUSE && !AdKeys.isShowingOpenAd) {
-                admobInterAd?.show(activity)
-                AdClickDurationTracker.adShow(
-                    activity, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReference
-                )
-            } else {
-                notifyAdClosedOnce()
-            }
-        } catch (e: Exception) {
-            AdClickDurationTracker.error(
-                activity,
-                adType = "INTERSTITIAL",
-                stage = "SHOW",
-                placement = adIdReference,
-                throwable = e,
-                message = "Interstitial show failed."
-            )
-            notifyAdClosedOnce()
-        }
-    }
-
-
-    fun isExitAppCall() {
-        isExitAppCall = true
-    }
-
-    private fun loadAd(adIdReferenceName: String, mContext: Activity) {
-        try {
-            if (!AdSharedPreference.getInstance(mContext).isAppPurchased && InternetController.getInstance(
-                    mContext
-                ).isInternetConnected
-            ) {
-                if (admobInterAd != null) {
-                    return
-                }
-                if (!canRequestAd) {
-                    return
-                }
-                canRequestAd = false
-                adIdReference = adIdReferenceName
-
-                AdClickDurationTracker.adRequestCalling(
-                    mContext, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReferenceName
-                )
-                val adId = FetchConfig.getInterstitialId(adIdReferenceName)
-
-                if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    startHandlerInstant()
-                    loadingProgress(mContext)
-                }
-                InterstitialAd.load(
-                    mContext,
-                    adId,
-                    AdRequest.Builder().build(),
-                    object : InterstitialAdLoadCallback() {
-                        override fun onAdLoaded(p0: InterstitialAd) {
-                            super.onAdLoaded(p0)
-                            canRequestAd = true
-                            admobInterAd = p0
-                            adIdReference = adIdReferenceName
-                            if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                                setAdmobFullScreen(activity = mContext, false, "")
-                            }
-                            AdClickDurationTracker.adRequestMatch(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(p0: LoadAdError) {
-                            super.onAdFailedToLoad(p0)
-                            canRequestAd = true
-                            admobInterAd = null
-                            if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                                notifyAdClosedOnce()
-                            }
-                            AdClickDurationTracker.adRequestFail(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-
-                        }
-                    })
-            } else {
-                canRequestAd = true
-                adLoadingDialog?.dismissAlertDialog()
-                if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    notifyAdClosedOnce()
-                }
-            }
-        } catch (e: Exception) {
-            canRequestAd = true
-            AdClickDurationTracker.error(
-                mContext,
-                adType = "INTERSTITIAL",
-                stage = "LOAD",
-                placement = adIdReferenceName,
-                throwable = e,
-                message = "Interstitial load flow failed."
-            )
-            onAdFailed()
-        }
-    }
-
-    private fun loadAdInstant(adIdReferenceName: String, mContext: Activity) {
-        try {
-            if (!AdSharedPreference.getInstance(mContext).isAppPurchased && InternetController.getInstance(
-                    mContext
-                ).isInternetConnected
-            ) {
-                if (admobInterAd != null) {
-                    return
-                }
-                if (!canRequestAd) {
-                    return
-                }
-                canRequestAd = false
-                adIdReference = adIdReferenceName
-
-                AdClickDurationTracker.adRequestCalling(
-                    mContext, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReferenceName
-                )
-                val adId = FetchConfig.getInterstitialId(adIdReferenceName)
-
-                startHandlerInstant()
-                loadingProgress(mContext)
-
-                InterstitialAd.load(
-                    mContext,
-                    adId,
-                    AdRequest.Builder().build(),
-                    object : InterstitialAdLoadCallback() {
-                        override fun onAdLoaded(p0: InterstitialAd) {
-                            super.onAdLoaded(p0)
-                            canRequestAd = true
-                            admobInterAd = p0
-                            adIdReference = adIdReferenceName
-                            if (isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                                setAdmobFullScreen(activity = mContext, false, "")
-                            }
-                            AdClickDurationTracker.adRequestMatch(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(p0: LoadAdError) {
-                            super.onAdFailedToLoad(p0)
-                            canRequestAd = true
-                            admobInterAd = null
-                            if (isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                                notifyAdClosedOnce()
-                            }
-                            AdClickDurationTracker.adRequestFail(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-
-                        }
-                    })
-            } else {
-                canRequestAd = true
-                adLoadingDialog?.dismissAlertDialog()
-                notifyAdClosedOnce()
-            }
-        } catch (e: Exception) {
-            canRequestAd = true
-            AdClickDurationTracker.error(
-                mContext,
-                adType = "INTERSTITIAL",
-                stage = "LOAD",
-                placement = adIdReferenceName,
-                throwable = e,
-                message = "Interstitial load flow failed."
-            )
-            adLoadingDialog?.dismissAlertDialog()
-            removeCallBacksInstant()
-            notifyAdClosedOnce()
-        }
-    }
-
-
-    fun preLoadAd(
-        adIdReferenceName: String, mContext: AppCompatActivity
-    ) {
-        try {
-            if (!AdSharedPreference.getInstance(mContext).isAppPurchased && InternetController.getInstance(
-                    mContext
-                ).isInternetConnected
-            ) {
-                if (admobInterAd != null) {
-                    return
-                }
-                if (!canRequestAd) {
-                    return
-                }
-                canRequestAd = false
-                adIdReference = adIdReferenceName
-
-                AdClickDurationTracker.adRequestCalling(
-                    mContext, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReferenceName
-                )
-                val adId = FetchConfig.getInterstitialId(adIdReferenceName)
-
-                InterstitialAd.load(
-                    mContext,
-                    adId,
-                    AdRequest.Builder().build(),
-                    object : InterstitialAdLoadCallback() {
-                        override fun onAdLoaded(p0: InterstitialAd) {
-                            super.onAdLoaded(p0)
-                            canRequestAd = true
-                            admobInterAd = p0
-
-                            AdClickDurationTracker.adRequestMatch(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(p0: LoadAdError) {
-                            super.onAdFailedToLoad(p0)
-                            AdClickDurationTracker.adRequestFail(
-                                mContext,
-                                adType = AdType.INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                            canRequestAd = true
-                            admobInterAd = null
-                        }
-                    })
-            } else {
-                canRequestAd = true
-            }
-        } catch (e: Exception) {
-            canRequestAd = true
-            AdClickDurationTracker.error(
-                mContext,
-                adType = "INTERSTITIAL",
-                stage = "PRELOAD",
-                placement = adIdReferenceName,
-                throwable = e,
-                message = "Interstitial preload flow failed."
-            )
-        }
+    fun preLoadAd(adIdReferenceName: String, mContext: Activity) {
+        requestAd(adIdReferenceName, mContext, onDemand = false)
     }
 
     fun removeCallBacksInstant() {
-        try {
-            isHandlerRunningInstant = false
-            handlerAd.removeCallbacks(runnableInstant)
-        } catch (ignored: Exception) {
-        }
+        isHandlerRunningInstant = false
+        pendingShowPlacement = null
+        handlerAd.removeCallbacks(runnableInstant)
     }
 
-    private fun onAdFailed() {
-        if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-            adLoadingDialog?.dismissAlertDialog()
-            removeCallBacksInstant()
-            notifyAdClosedOnce()
-        }
-    }
+    // endregion
+
+    // region counter
 
     fun resetInterstitialCounter() {
         FirebaseValue.allAppInterstitialAdCount = 0
     }
 
     fun counterUpdateInterstitialCounter(counterEnable: Boolean) {
-        if(counterEnable){
+        if (counterEnable) {
             FirebaseValue.allAppInterstitialAdCount++
         }
+    }
+
+    /**
+     * @param splashCounter true: show when count >= threshold and reset to 0 (the
+     * interstitialCounterStartSplash mode); false: show on the first call and then every
+     * threshold calls, resetting to 1.
+     * @param waitForMissingAd true: when no ad is cached, load one with a dialog and show it;
+     * false: skip this turn and preload in the background.
+     */
+    private fun runCounter(
+        activity: Activity, placement: String, splashCounter: Boolean, waitForMissingAd: Boolean
+    ) {
+        val count = FirebaseValue.allAppInterstitialAdCount
+        val threshold = FirebaseValue.allAppInterstitialAdCountChange
+        val due = if (splashCounter) count >= threshold else (count == 0 || count >= threshold)
+        if (due) {
+            FirebaseValue.allAppInterstitialAdCount = if (splashCounter) 0 else 1
+            when {
+                getReadyAd() != null -> showReadyAd(activity, placement)
+                waitForMissingAd -> requestAd(placement, activity, onDemand = true)
+                else -> {
+                    notifyAdClosedOnce()
+                    requestAd(placement, activity, onDemand = false)
+                }
+            }
+        } else {
+            FirebaseValue.allAppInterstitialAdCount++
+            notifyAdClosedOnce()
+            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
+                requestAd(placement, activity, onDemand = false)
+            }
+        }
+    }
+
+    // endregion
+
+    // region public show calls
+
+    /** Returns false (and logs) when another interstitial flow is already running. */
+    private fun beginFlow(
+        activity: Activity, listener: InterstitialControllerListener, call: String
+    ): Boolean {
+        if (isBusy()) {
+            AdGate.logWarn("Interstitial $call ignored: another interstitial is already being shown.")
+            return false
+        }
+        mInterstitialControllerListener = listener
+        markTerminalPending()
+        activityRef = WeakReference(activity)
+        return true
     }
 
     fun showInterstitial(
@@ -588,23 +483,17 @@ class AdmobInterstitialAd {
         enable: Boolean,
         interstitialControllerListener: InterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enable || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            if (enable) {
-                FirebaseValue.allAppInterstitialAdCount++
-            }
-            interstitialControllerListener.onAdClosed()
-        } else {
-            if (FirebaseValue.interstitialCounterStartSplash) {
-                startCounterSplashExecute(activity, adIdString)
-            } else {
-                startCounterMainExecute(activity, adIdString)
-            }
+        if (!beginFlow(activity, interstitialControllerListener, "showInterstitial")) return
+        if (!enable || !AdGate.canShowFullScreen(activity)) {
+            if (enable) FirebaseValue.allAppInterstitialAdCount++
+            notifyAdClosedOnce()
+            return
         }
+        runCounter(
+            activity, adIdString,
+            splashCounter = FirebaseValue.interstitialCounterStartSplash,
+            waitForMissingAd = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+        )
     }
 
     fun showInterstitialPreLoad(
@@ -613,23 +502,17 @@ class AdmobInterstitialAd {
         enable: Boolean,
         interstitialControllerListener: InterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enable || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            if (enable) {
-                FirebaseValue.allAppInterstitialAdCount++
-            }
-            interstitialControllerListener.onAdClosed()
-        } else {
-            if (FirebaseValue.interstitialCounterStartSplash) {
-                startCounterSplashExecutePreLoad(activity, adIdString)
-            } else {
-                startCounterMainExecutePreLoad(activity, adIdString)
-            }
+        if (!beginFlow(activity, interstitialControllerListener, "showInterstitialPreLoad")) return
+        if (!enable || !AdGate.canShowFullScreen(activity)) {
+            if (enable) FirebaseValue.allAppInterstitialAdCount++
+            notifyAdClosedOnce()
+            return
         }
+        runCounter(
+            activity, adIdString,
+            splashCounter = FirebaseValue.interstitialCounterStartSplash,
+            waitForMissingAd = true
+        )
     }
 
     fun showInterstitialClickAndBack(
@@ -639,22 +522,16 @@ class AdmobInterstitialAd {
         enable: Boolean,
         interstitialControllerListener: InterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (!isBackPressAdShow || FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(
-                activity
-            ).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enable || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            interstitialControllerListener.onAdClosed()
-        } else {
-            if (FirebaseValue.interstitialCounterStartSplash) {
-                startCounterSplashExecute(activity, adIdString)
-            } else {
-                startCounterMainExecute(activity, adIdString)
-            }
+        if (!beginFlow(activity, interstitialControllerListener, "showInterstitialClickAndBack")) return
+        if (!isBackPressAdShow || !enable || !AdGate.canShowFullScreen(activity)) {
+            notifyAdClosedOnce()
+            return
         }
+        runCounter(
+            activity, adIdString,
+            splashCounter = FirebaseValue.interstitialCounterStartSplash,
+            waitForMissingAd = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+        )
     }
 
     fun showInterstitialEveryClick(
@@ -663,42 +540,21 @@ class AdmobInterstitialAd {
         enableAds: Boolean,
         interstitialControllerListener: InterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enableAds || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            interstitialControllerListener.onAdClosed()
-        } else {
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                canRequestAd = true
-                admobInterAd = null
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    notifyAdClosedOnce()
-                }
-                loadAd(adIdString, activity)
+        if (!beginFlow(activity, interstitialControllerListener, "showInterstitialEveryClick")) return
+        if (!enableAds || !AdGate.canShowFullScreen(activity)) {
+            notifyAdClosedOnce()
+            return
+        }
+        when {
+            getReadyAd() != null -> showReadyAd(activity, adIdString)
+            FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE -> {
+                notifyAdClosedOnce()
+                requestAd(adIdString, activity, onDemand = false)
             }
 
+            else -> requestAd(adIdString, activity, onDemand = true)
         }
     }
-
 
     fun showInterstitialIfSplashFail(
         adIdString: String,
@@ -706,37 +562,17 @@ class AdmobInterstitialAd {
         enableAds: Boolean,
         interstitialControllerListener: InterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enableAds || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            interstitialControllerListener.onAdClosed()
-        } else {
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                canRequestAd = true
-                admobInterAd = null
-                notifyAdClosedOnce()
-            }
-
+        if (!beginFlow(activity, interstitialControllerListener, "showInterstitialIfSplashFail")) return
+        if (!enableAds || !AdGate.canShowFullScreen(activity) || getReadyAd() == null) {
+            notifyAdClosedOnce()
+            return
         }
+        showReadyAd(activity, adIdString)
+    }
+
+    @Deprecated("Has no effect; kept for source compatibility.")
+    fun isExitAppCall() {
+        isExitAppCall = true
     }
 
     fun android15Support() {
@@ -745,211 +581,102 @@ class AdmobInterstitialAd {
         }
     }
 
-    private fun startCounterSplashExecute(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 0
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadAd(adIdString, activity)
-                } else {
-                    mInterstitialControllerListener?.onAdClosed()
-                }
-            }
+    // endregion
+
+    // region show
+
+    /** A cached ad is ready: optionally show the 1 s loading dialog, then show it. */
+    private fun showReadyAd(activity: Activity, placement: String) {
+        isShowInProgress = true
+        showStartedAt = AdGate.now()
+        if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && !FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
+            showFullScreen(activity, placement)
         } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadAd(adIdString, activity)
-            }
+            loadingProgress(activity)
+            handlerAd.postDelayed({ showFullScreen(activity, placement) }, LOADING_DIALOG_MILLIS)
         }
     }
 
-    private fun startCounterMainExecute(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount == 0 || FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 1
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                if (!FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadAd(adIdString, activity)
-                } else {
-                    mInterstitialControllerListener?.onAdClosed()
-                }
-            }
-        } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadAd(adIdString, activity)
-            }
+    /**
+     * @param reloadPlacement placement used for the background reload after this ad closes.
+     */
+    private fun showFullScreen(activity: Activity, reloadPlacement: String) {
+        dismissLoading()
+        val ad = getReadyAd()
+        // Re-check everything after the loading delay: the user may have bought premium,
+        // left the app, or closed this screen in the meantime.
+        if (ad == null || !AdGate.canShowFullScreenNow(activity)) {
+            isShowInProgress = false
+            notifyAdClosedOnce()
+            return
         }
-    }
+        val trackedPlacement = adIdReference.ifEmpty { reloadPlacement }
+        // Consume the ad before show(): a second show() can never reuse it.
+        admobInterAd = null
+        adLoadedAt = 0L
 
-    private fun startCounterSplashExecutePreLoad(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 0
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                loadAdInstant(adIdString, activity)
-            }
-        } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadAd(adIdString, activity)
-            }
-        }
-    }
-
-    private fun startCounterMainExecutePreLoad(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount == 0 || FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 1
-            if (admobInterAd != null) {
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, false, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, false, adIdString)
-                    }, 1000)
-                }
-            } else {
-                loadAdInstant(adIdString, activity)
-            }
-        } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadAd(adIdString, activity)
-            }
-        }
-    }
-
-    private fun loadingProgress(activity: Activity) {
-        adLoadingDialog?.dismissAlertDialog()
-        adLoadingDialog = null
-        adLoadingDialog = AdLoadingDialog(activity)
-        adLoadingDialog?.showAlertDialog()
-    }
-
-    private fun setAdmobFullScreen(
-        activity: Activity, isFromSplash: Boolean, adIdString: String
-    ) {
-        android15Support()
-        adLoadingDialog?.dismissAlertDialog()
-
-        admobInterAd?.let { ad ->
-            ad.onPaidEventListener = AdRevenueTracker.paidEventListener(
-                activity, AdType.INTERSTITIAL, adIdReference, ad.adUnitId
-            ) { ad.responseInfo }
-        }
-        admobInterAd?.fullScreenContentCallback = object : FullScreenContentCallback() {
+        if (Build.VERSION.SDK_INT >= 35) ad.setImmersiveMode(true)
+        ad.onPaidEventListener = AdRevenueTracker.paidEventListener(
+            activity, AdType.INTERSTITIAL, trackedPlacement, ad.adUnitId
+        ) { ad.responseInfo }
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
             override fun onAdClicked() {
-                super.onAdClicked()
                 AdClickDurationTracker.startTracking(
-                    activity, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReference
+                    activity, adType = AdType.INTERSTITIAL, adIdReferenceName = trackedPlacement
                 )
-            }
-
-            override fun onAdDismissedFullScreenContent() {
-                super.onAdDismissedFullScreenContent()
-                FirebaseValue.IS_INTER_SHOWING = false
-                admobInterAd = null
-                adLoadingDialog?.dismissAlertDialog()
-                notifyAdClosedOnce()
-                if (iapScreenShow) {
-                    iapScreenShow = false
-                    mInterstitialControllerListener?.onIapShow()
-                }
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadAd(adIdString, activity)
-                }
             }
 
             override fun onAdShowedFullScreenContent() {
-                super.onAdShowedFullScreenContent()
                 FirebaseValue.IS_INTER_SHOWING = true
+                dismissLoading()
                 mInterstitialControllerListener?.onSplashAdViewGone()
-                adLoadingDialog?.dismissAlertDialog()
-                admobInterAd = null
+            }
+
+            override fun onAdDismissedFullScreenContent() {
+                finishShow()
+                if (AdKeys.iapScreenShow) {
+                    AdKeys.iapScreenShow = false
+                    mInterstitialControllerListener?.onIapShow()
+                }
+                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
+                    requestAd(reloadPlacement, activity, onDemand = false)
+                }
             }
 
             override fun onAdFailedToShowFullScreenContent(p0: AdError) {
-                super.onAdFailedToShowFullScreenContent(p0)
-                AdClickDurationTracker.adRequestFail(
-                    activity, adType = AdType.INTERSTITIAL, adIdReferenceName = adIdReference
+                AdClickDurationTracker.adShowFail(
+                    activity, AdType.INTERSTITIAL, trackedPlacement, p0.message
                 )
-                admobInterAd = null
-                FirebaseValue.IS_INTER_SHOWING = false
-                adLoadingDialog?.dismissAlertDialog()
-                notifyAdClosedOnce()
+                finishShow()
                 if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadAd(adIdString, activity)
+                    requestAd(reloadPlacement, activity, onDemand = false)
                 }
             }
         }
-
-        showAdmobAd(activity)
+        try {
+            ad.show(activity)
+            AdClickDurationTracker.adShow(
+                activity, adType = AdType.INTERSTITIAL, adIdReferenceName = trackedPlacement
+            )
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                activity,
+                adType = "INTERSTITIAL",
+                stage = "SHOW",
+                placement = trackedPlacement,
+                throwable = e,
+                message = "Interstitial show failed."
+            )
+            finishShow()
+        }
     }
 
+    private fun finishShow() {
+        FirebaseValue.IS_INTER_SHOWING = false
+        isShowInProgress = false
+        dismissLoading()
+        notifyAdClosedOnce()
+    }
+
+    // endregion
 }

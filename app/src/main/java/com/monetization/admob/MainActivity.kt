@@ -1,7 +1,12 @@
 package com.monetization.admob
 
-import android.graphics.Color
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Button
+import com.monetization.admob.qa.ComposeQaActivity
+import com.monetization.admob.qa.QaLog
+import com.monetization.admob.qa.QaTestIds
+import com.monetization.admob.qa.XmlQaActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.graphics.toColorInt
@@ -73,7 +78,7 @@ class MainActivity : AppCompatActivity() {
         FetchConfig.assignRemoteConfigValues(adsConfig)
         FetchConfig.assignBuildConfig(BuildConfig.DEBUG)
 
-        val networkConfig = NetworkIdConfig(
+        val releaseNetworkConfig = NetworkIdConfig(
             interstitialAds = mapOf(
                 "default" to "ca-app-pub-xxx/000",   // 🔥 fallback interstitial
                 "splash" to "ca-app-pub-xxx/111",
@@ -100,6 +105,35 @@ class MainActivity : AppCompatActivity() {
         )
 
 
-        FetchConfig.initializeNetWorkId(networkConfig)
+        // Debug builds use Google's public test ad units only.
+        FetchConfig.initializeNetWorkId(
+            if (BuildConfig.DEBUG) qaNetworkConfig() else releaseNetworkConfig
+        )
+
+        IkAdSdk.startSplash(this) { canRequestAds ->
+            QaLog.log("Consent finished: canRequestAds=$canRequestAds")
+            (application as? IkAdPluginAppClass)?.apply {
+                initFirst()
+                initOpenAd("open_app_id", true)
+            }
+        }
+        findViewById<Button>(R.id.btn_xml_qa).setOnClickListener {
+            startActivity(Intent(this, XmlQaActivity::class.java))
+        }
+        findViewById<Button>(R.id.btn_compose_qa).setOnClickListener {
+            startActivity(Intent(this, ComposeQaActivity::class.java))
+        }
+    }
+
+    private fun qaNetworkConfig(): NetworkIdConfig {
+        fun all(id: String, vararg keys: String) = (listOf("default") + keys).associateWith { id }
+        return NetworkIdConfig(
+            interstitialAds = all(QaTestIds.INTERSTITIAL, "splash", "home", "exit"),
+            rewardedInterstitialAds = all(QaTestIds.REWARDED_INTERSTITIAL, "home"),
+            nativeAdId = all(QaTestIds.NATIVE, "home_native", "details_native"),
+            bannerAdId = all(QaTestIds.BANNER, "home_banner", "bottom_banner") +
+                    mapOf("collapse_banner" to QaTestIds.COLLAPSIBLE_BANNER),
+            openAppAdId = all(QaTestIds.APP_OPEN, "open_app_id")
+        )
     }
 }

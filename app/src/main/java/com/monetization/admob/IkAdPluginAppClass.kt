@@ -72,6 +72,8 @@ class IkAdPluginAppClass : Application(), Application.ActivityLifecycleCallbacks
             IkAdSdk.setCurrentActivity(null)
         }
         canShowOpenAd = true
-        IS_APP_PAUSE = false
+        // Do not reset IS_APP_PAUSE here: the system can destroy a back-stack activity while
+        // the app is in the background, and resetting the flag then would allow full-screen ads
+        // to show in the background. onActivityResumed already clears it.
     }
 }

@@ -5,68 +5,64 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.view.LayoutInflater
 import android.view.WindowManager
-import com.monetization.ikadplugin.R
 import androidx.core.graphics.drawable.toDrawable
+import com.monetization.ikadplugin.R
 
 class AdLoadingDialog(private val activity: Activity?) {
     private var alertDialog1: AlertDialog? = null
+
     fun showAlertDialog() {
         try {
-            val currentActivity = activity ?: return
-            if (currentActivity.isFinishing || currentActivity.isDestroyed) return
+            if (!AdGate.isAlive(activity)) return
             val dialog = alertDialog1 ?: return
             if (!dialog.isShowing) {
                 dialog.show()
             }
-        } catch (ignored: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Ad loading dialog show failed", e)
         }
     }
 
-//    fun dismissAlertDialog(activity: Activity?) {
-//        try {
-//            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-//                if (alertDialog1!!.isShowing) {
-//                    alertDialog1?.dismiss()
-//                }
-//            }
-//        } catch (ignored: Exception) {
-//        }
-//    }
+    /**
+     * Dismisses the dialog even when the activity is already finishing: skipping the dismiss
+     * in that state is what produced "Activity has leaked window" errors.
+     */
     fun dismissAlertDialog() {
         try {
-            val currentActivity = activity ?: return
-            if (currentActivity.isFinishing || currentActivity.isDestroyed) return
             val dialog = alertDialog1 ?: return
-            if (dialog.isShowing) {
+            if (dialog.isShowing && activity?.isDestroyed != true) {
                 dialog.dismiss()
             }
-        } catch (ignored: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Ad loading dialog dismiss failed", e)
         }
     }
 
     fun setBlackColor() {
         try {
             alertDialog1?.window?.setBackgroundDrawable(Color.BLACK.toDrawable())
-        } catch (_: Exception) {
-
+        } catch (e: Exception) {
+            AdGate.logWarn("Ad loading dialog colour change failed", e)
         }
     }
 
     init {
         try {
-            val builder = AlertDialog.Builder(activity, R.style.AdLoadingDialog)
-            val v1 = LayoutInflater.from(activity).inflate(R.layout.ad_loading_dialog, null)
-            builder.setView(v1)
-            alertDialog1 = builder.create().apply {
-                setCanceledOnTouchOutside(false)
-                setCancelable(false)
-                window?.setLayout(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT
-                )
+            if (activity != null) {
+                val builder = AlertDialog.Builder(activity, R.style.AdLoadingDialog)
+                val v1 = LayoutInflater.from(activity).inflate(R.layout.ad_loading_dialog, null)
+                builder.setView(v1)
+                alertDialog1 = builder.create().apply {
+                    setCanceledOnTouchOutside(false)
+                    setCancelable(false)
+                    window?.setLayout(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT
+                    )
+                }
             }
-
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AdGate.logWarn("Ad loading dialog create failed", e)
         }
     }
 }

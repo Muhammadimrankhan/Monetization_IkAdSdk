@@ -26,7 +26,7 @@
             android:layout_gravity="center"
             android:layout_marginTop="@dimen/_20sdp"
             android:gravity="center"
-            android:text="Ad Loading..."
+            android:text="@string/ikadplugin_ad_loading"
             android:textStyle="bold"
             android:textColor="@color/white"
             android:textSize="@dimen/_15ssp" />

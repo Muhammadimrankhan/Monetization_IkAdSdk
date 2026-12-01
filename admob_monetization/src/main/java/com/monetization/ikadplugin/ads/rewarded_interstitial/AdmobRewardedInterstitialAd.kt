@@ -1,28 +1,41 @@
 package com.monetization.ikadplugin.ads.rewarded_interstitial
 
 import android.app.Activity
+import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import androidx.appcompat.app.AppCompatActivity
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAdLoadCallback
+import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.AdKeys
-import com.monetization.ikadplugin.ads.AdKeys.iapScreenShow
 import com.monetization.ikadplugin.ads.AdLoadingDialog
 import com.monetization.ikadplugin.ads.FirebaseValue
 import com.monetization.ikadplugin.ads_duration_tracker.AdClickDurationTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdRevenueTracker
 import com.monetization.ikadplugin.ads_duration_tracker.AdType
-import com.monetization.ikadplugin.consent_sdk.GoogleMobileAdsConsentManager
 import com.monetization.ikadplugin.firebase_value_fetch.FetchConfig
-import com.monetization.ikadplugin.internetController.InternetController
-import com.monetization.ikadplugin.pref.AdSharedPreference
+import java.lang.ref.WeakReference
 
+/**
+ * Rewarded interstitial controller.
+ *
+ * AdMob policy: a rewarded interstitial must be preceded by an intro screen that tells the
+ * user about the reward and lets them opt out. Call the show methods only after the user
+ * accepted that screen; never call them automatically when a screen opens.
+ *
+ * Callback contract since 0.1.33 (per show call, exactly one terminal callback):
+ * - ad shown and dismissed: [RewardedInterstitialControllerListener.onAdRewardGranted]
+ *   (true when the reward was earned) then [RewardedInterstitialControllerListener.onAdClosed];
+ * - skipped by the gate or the frequency counter: onAdClosed;
+ * - the user waited but no ad could be loaded or shown (load error, timeout, show error):
+ *   [RewardedInterstitialControllerListener.onAdFailed].
+ * Background reloads never call the show listener.
+ */
 class AdmobRewardedInterstitialAd {
 
     companion object {
@@ -30,497 +43,420 @@ class AdmobRewardedInterstitialAd {
         @Volatile
         private var instance: AdmobRewardedInterstitialAd? = null
 
-        fun getInstance(
-        ): AdmobRewardedInterstitialAd {
-
+        fun getInstance(): AdmobRewardedInterstitialAd {
             return instance ?: synchronized(this) {
-                instance ?: AdmobRewardedInterstitialAd(
-                ).also { instance = it }
+                instance ?: AdmobRewardedInterstitialAd().also { instance = it }
             }
         }
+
+        private const val ON_DEMAND_TIMEOUT_MILLIS = 6000L
+        private const val LOADING_DIALOG_MILLIS = 1000L
+        private const val STALE_LOAD_MILLIS = 60_000L
+        private const val STALE_SHOW_MILLIS = 30_000L
     }
 
     private val handlerAd: Handler = Handler(Looper.getMainLooper())
-    private var isExitAppCall = false
-    private var canRequestAd = true
-    private var admobInterAd: RewardedInterstitialAd? = null
-    private var mInterstitialControllerListener: RewardedInterstitialControllerListener? = null
+
+    private var rewardedAd: RewardedInterstitialAd? = null
+    private var adLoadedAt = 0L
     private var adIdReference = ""
-    private var isHandlerRunningInstant = false
+
+    private var isLoading = false
+    private var loadStartedAt = 0L
+    private var preloadListener: RewardedInterstitialControllerListener? = null
+
+    private var flowListener: RewardedInterstitialControllerListener? = null
     private var canDispatchTerminalCallback = false
+    private var activityRef: WeakReference<Activity>? = null
+    private var adLoadingDialog: AdLoadingDialog? = null
+
+    private var isHandlerRunningInstant = false
+    private var pendingShowPlacement: String? = null
+
+    private var isShowInProgress = false
+    private var showStartedAt = 0L
+
+    @Suppress("unused")
+    private var isExitAppCall = false
+
+    /** True once the user earned the reward of the ad currently on screen. */
+    var isRewardComplete = false
+
     private val runnableInstant = Runnable {
-        if (mInterstitialControllerListener != null && isHandlerRunningInstant) {
-            canRequestAd = true
-            adLoadingDialog?.dismissAlertDialog()
+        if (isHandlerRunningInstant) {
             isHandlerRunningInstant = false
-            try {
-                notifyAdClosedOnce()
-            } catch (_: Exception) {
-            }
+            pendingShowPlacement = null
+            dismissLoading()
+            notifyTerminal(failed = true)
         }
     }
 
-    private fun startHandlerInstant() {
-        isHandlerRunningInstant = true
-        handlerAd.postDelayed(runnableInstant, 6000)
-    }
-
-
-    private var adLoadingDialog: AdLoadingDialog? = null
+    // region helpers
 
     private fun markTerminalPending() {
         canDispatchTerminalCallback = true
     }
 
-    private fun notifyAdClosedOnce() {
+    private fun notifyTerminal(failed: Boolean) {
         if (!canDispatchTerminalCallback) return
         canDispatchTerminalCallback = false
-        mInterstitialControllerListener?.onAdClosed()
+        if (failed) flowListener?.onAdFailed() else flowListener?.onAdClosed()
     }
 
+    private fun currentActivity(): Activity? = activityRef?.get()?.takeIf { AdGate.isAlive(it) }
 
-    fun hasAd(): Boolean {
-        return (admobInterAd != null)
-    }
-
-    private fun showAdmobAd(activity: Activity) {
-        try {
-            if (admobInterAd != null && !AdKeys.IS_APP_PAUSE && !AdKeys.isShowingOpenAd) {
-                admobInterAd?.show(activity) { rewardItem ->
-                    isRewardComplete = true
-                    // Handle the reward.
-
-                    val rewardAmount = rewardItem.amount
-                    val rewardType = rewardItem.type
-                    mInterstitialControllerListener?.onUserEarnedReward(rewardType, rewardAmount)
-                    AdClickDurationTracker.userEarnedRewardedValue(
-                        activity, rewardType, rewardAmount
-                    )
-                }
-                AdClickDurationTracker.adShow(
-                    activity,
-                    adType = AdType.REWARDED_INTERSTITIAL,
-                    adIdReferenceName = adIdReference
-                )
-            } else {
-                notifyAdClosedOnce()
-            }
-        } catch (e: Exception) {
-            AdClickDurationTracker.error(
-                activity,
-                adType = "REWARDED_INTERSTITIAL",
-                stage = "SHOW",
-                placement = adIdReference,
-                throwable = e,
-                message = "Rewarded interstitial show failed."
-            )
-            notifyAdClosedOnce()
+    private fun getReadyAd(): RewardedInterstitialAd? {
+        val ad = rewardedAd ?: return null
+        if (!AdGate.isFresh(adLoadedAt)) {
+            rewardedAd = null
+            adLoadedAt = 0L
+            return null
         }
+        return ad
     }
 
+    private fun isLoadInFlight(): Boolean =
+        isLoading && AdGate.now() - loadStartedAt < STALE_LOAD_MILLIS
 
+    private fun isBusy(): Boolean {
+        if (isHandlerRunningInstant || FirebaseValue.IS_INTER_SHOWING) return true
+        return isShowInProgress && AdGate.now() - showStartedAt < STALE_SHOW_MILLIS
+    }
+
+    private fun loadingProgress(activity: Activity) {
+        dismissLoading()
+        adLoadingDialog = AdLoadingDialog(activity).also { it.showAlertDialog() }
+    }
+
+    private fun dismissLoading() {
+        adLoadingDialog?.dismissAlertDialog()
+        adLoadingDialog = null
+    }
+
+    fun hasAd(): Boolean = getReadyAd() != null
+
+    @Deprecated("Has no effect; kept for source compatibility.")
     fun isExitAppCall() {
         isExitAppCall = true
     }
 
-    private fun loadRewardedAd(adIdReferenceName: String, mContext: Activity) {
-        try {
-            if (!AdSharedPreference.getInstance(mContext).isAppPurchased && InternetController.getInstance(
-                    mContext
-                ).isInternetConnected
-            ) {
-                if (admobInterAd != null) {
-                    return
-                }
-                if (!canRequestAd) {
-                    return
-                }
-                canRequestAd = false
-                adIdReference = adIdReferenceName
-
-                AdClickDurationTracker.adRequestCalling(
-                    mContext,
-                    adType = AdType.REWARDED_INTERSTITIAL,
-                    adIdReferenceName = adIdReferenceName
-                )
-                val adId = FetchConfig.getRewardedInterstitialId(adIdReferenceName)
-
-                if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    startHandlerInstant()
-                    loadingProgress(mContext)
-                }
-                RewardedInterstitialAd.load(
-                    mContext,
-                    adId,
-                    AdRequest.Builder().build(),
-                    object : RewardedInterstitialAdLoadCallback() {
-                        override fun onAdLoaded(p0: RewardedInterstitialAd) {
-                            super.onAdLoaded(p0)
-                            canRequestAd = true
-                            admobInterAd = p0
-                            adIdReference = adIdReferenceName
-                            if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                                setAdmobFullScreen(activity = mContext, "")
-                            }
-                            AdClickDurationTracker.adRequestMatch(
-                                mContext,
-                                adType = AdType.REWARDED_INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(p0: LoadAdError) {
-                            super.onAdFailedToLoad(p0)
-                            canRequestAd = true
-                            admobInterAd = null
-                            if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-                                adLoadingDialog?.dismissAlertDialog()
-                                removeCallBacksInstant()
-                            }
-                            canDispatchTerminalCallback = false
-                            mInterstitialControllerListener?.onAdFailed()
-                            AdClickDurationTracker.adRequestFail(
-                                mContext,
-                                adType = AdType.REWARDED_INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-
-                        }
-                    })
-            } else {
-                canRequestAd = true
-                adLoadingDialog?.dismissAlertDialog()
-                if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    notifyAdClosedOnce()
-                }
-            }
-        } catch (e: Exception) {
-            canRequestAd = true
-            AdClickDurationTracker.error(
-                mContext,
-                adType = "REWARDED_INTERSTITIAL",
-                stage = "LOAD",
-                placement = adIdReferenceName,
-                throwable = e,
-                message = "Rewarded interstitial load flow failed."
-            )
-            onAdFailed()
-        }
-    }
-
-
-    fun preLoadAd(
-        adIdReferenceName: String,
-        mContext: AppCompatActivity,
-        interstitialControllerListener: RewardedInterstitialControllerListener
-    ) {
-        try {
-            if (!AdSharedPreference.getInstance(mContext).isAppPurchased && InternetController.getInstance(
-                    mContext
-                ).isInternetConnected
-            ) {
-                if (admobInterAd != null) {
-                    return
-                }
-                if (!canRequestAd) {
-                    return
-                }
-                canRequestAd = false
-                adIdReference = adIdReferenceName
-
-                AdClickDurationTracker.adRequestCalling(
-                    mContext,
-                    adType = AdType.REWARDED_INTERSTITIAL,
-                    adIdReferenceName = adIdReferenceName
-                )
-                val adId = FetchConfig.getRewardedInterstitialId(adIdReferenceName)
-
-                RewardedInterstitialAd.load(
-                    mContext,
-                    adId,
-                    AdRequest.Builder().build(),
-                    object : RewardedInterstitialAdLoadCallback() {
-                        override fun onAdLoaded(p0: RewardedInterstitialAd) {
-                            super.onAdLoaded(p0)
-                            canRequestAd = true
-                            admobInterAd = p0
-
-                            AdClickDurationTracker.adRequestMatch(
-                                mContext,
-                                adType = AdType.REWARDED_INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                        }
-
-                        override fun onAdFailedToLoad(p0: LoadAdError) {
-                            super.onAdFailedToLoad(p0)
-                            AdClickDurationTracker.adRequestFail(
-                                mContext,
-                                adType = AdType.REWARDED_INTERSTITIAL,
-                                adIdReferenceName = adIdReferenceName
-                            )
-                            canDispatchTerminalCallback = false
-                            interstitialControllerListener.onAdFailed()
-                            canRequestAd = true
-                            admobInterAd = null
-                        }
-                    })
-            } else {
-                canRequestAd = true
-            }
-        } catch (e: Exception) {
-            canRequestAd = true
-            AdClickDurationTracker.error(
-                mContext,
-                adType = "REWARDED_INTERSTITIAL",
-                stage = "PRELOAD",
-                placement = adIdReferenceName,
-                throwable = e,
-                message = "Rewarded interstitial preload flow failed."
-            )
+    fun android15Support() {
+        if (Build.VERSION.SDK_INT >= 35) {
+            rewardedAd?.setImmersiveMode(true)
         }
     }
 
     fun removeCallBacksInstant() {
+        isHandlerRunningInstant = false
+        pendingShowPlacement = null
+        handlerAd.removeCallbacks(runnableInstant)
+    }
+
+    // endregion
+
+    // region requests
+
+    private fun requestAd(placement: String, context: Context, onDemand: Boolean) {
         try {
-            isHandlerRunningInstant = false
-            handlerAd.removeCallbacks(runnableInstant)
-        } catch (ignored: Exception) {
+            if (!AdGate.canRequestAds(context)) {
+                if (onDemand) {
+                    dismissLoading()
+                    notifyTerminal(failed = false)
+                }
+                return
+            }
+            if (onDemand) startOnDemandWait(context as? Activity, placement)
+
+            if (getReadyAd() != null) {
+                if (onDemand) deliverOnDemand()
+                return
+            }
+            if (isLoadInFlight()) return
+
+            isLoading = true
+            loadStartedAt = AdGate.now()
+            AdClickDurationTracker.adRequestCalling(
+                context, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = placement
+            )
+            RewardedInterstitialAd.load(
+                context,
+                FetchConfig.getRewardedInterstitialId(placement),
+                AdRequest.Builder().build(),
+                object : RewardedInterstitialAdLoadCallback() {
+                    override fun onAdLoaded(p0: RewardedInterstitialAd) {
+                        isLoading = false
+                        rewardedAd = p0
+                        adLoadedAt = AdGate.now()
+                        adIdReference = placement
+                        AdClickDurationTracker.adRequestMatch(
+                            context, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = placement
+                        )
+                        preloadListener?.onAdLoaded()
+                        preloadListener = null
+                        if (pendingShowPlacement != null && isHandlerRunningInstant) {
+                            flowListener?.onAdLoaded()
+                            deliverOnDemand()
+                        }
+                    }
+
+                    override fun onAdFailedToLoad(p0: LoadAdError) {
+                        isLoading = false
+                        AdClickDurationTracker.adRequestFail(
+                            context, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = placement
+                        )
+                        preloadListener?.onAdFailed()
+                        preloadListener = null
+                        if (isHandlerRunningInstant) {
+                            removeCallBacksInstant()
+                            dismissLoading()
+                            notifyTerminal(failed = true)
+                        }
+                    }
+                })
+        } catch (e: Exception) {
+            isLoading = false
+            AdClickDurationTracker.error(
+                context,
+                adType = "REWARDED_INTERSTITIAL",
+                stage = "LOAD",
+                placement = placement,
+                throwable = e,
+                message = "Rewarded interstitial load flow failed."
+            )
+            preloadListener?.onAdFailed()
+            preloadListener = null
+            if (isHandlerRunningInstant || onDemand) {
+                removeCallBacksInstant()
+                dismissLoading()
+                notifyTerminal(failed = true)
+            }
         }
     }
 
-    private fun onAdFailed() {
-        if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE && isHandlerRunningInstant) {
-            adLoadingDialog?.dismissAlertDialog()
-            removeCallBacksInstant()
-            notifyAdClosedOnce()
+    private fun startOnDemandWait(activity: Activity?, placement: String) {
+        if (isHandlerRunningInstant) return
+        pendingShowPlacement = placement
+        isHandlerRunningInstant = true
+        handlerAd.postDelayed(runnableInstant, ON_DEMAND_TIMEOUT_MILLIS)
+        if (activity != null) {
+            activityRef = WeakReference(activity)
+            loadingProgress(activity)
         }
     }
 
+    private fun deliverOnDemand() {
+        val placement = pendingShowPlacement ?: return
+        removeCallBacksInstant()
+        val activity = currentActivity()
+        if (activity == null) {
+            dismissLoading()
+            notifyTerminal(failed = false)
+            return
+        }
+        isShowInProgress = true
+        showStartedAt = AdGate.now()
+        showFullScreen(activity, placement)
+    }
+
+    /**
+     * Preloads an ad. [interstitialControllerListener] only receives onAdLoaded / onAdFailed
+     * for this preload request; it never affects a show flow.
+     */
+    fun preLoadAd(
+        adIdReferenceName: String,
+        mContext: Activity,
+        interstitialControllerListener: RewardedInterstitialControllerListener
+    ) {
+        if (getReadyAd() != null) {
+            interstitialControllerListener.onAdLoaded()
+            return
+        }
+        if (!AdGate.canRequestAds(mContext)) {
+            interstitialControllerListener.onAdFailed()
+            return
+        }
+        preloadListener = interstitialControllerListener
+        requestAd(adIdReferenceName, mContext, onDemand = false)
+    }
+
+    // endregion
+
+    // region public show calls
+
+    private fun beginFlow(
+        activity: Activity, listener: RewardedInterstitialControllerListener, call: String
+    ): Boolean {
+        if (isBusy()) {
+            AdGate.logWarn("Rewarded interstitial $call ignored: an ad is already being shown.")
+            return false
+        }
+        flowListener = listener
+        markTerminalPending()
+        activityRef = WeakReference(activity)
+        return true
+    }
+
+    /**
+     * Counter-gated show for transition-style rewarded interstitials. Uses its own counter
+     * ([FirebaseValue.rewardedInterstitialAdCount]) with the interstitial threshold, so it no
+     * longer changes interstitial pacing. For a "watch an ad to get X" button use
+     * [showRewardedInterstitialEveryClick].
+     */
     fun showRewardedInterstitial(
         adIdString: String,
         activity: Activity,
         enable: Boolean,
         interstitialControllerListener: RewardedInterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enable || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            if (enable) {
-                FirebaseValue.allAppInterstitialAdCount++
-            }
-            interstitialControllerListener.onAdClosed()
+        if (!beginFlow(activity, interstitialControllerListener, "showRewardedInterstitial")) return
+        if (!enable || !AdGate.canShowFullScreen(activity)) {
+            if (enable) FirebaseValue.rewardedInterstitialAdCount++
+            notifyTerminal(failed = false)
+            return
+        }
+        val count = FirebaseValue.rewardedInterstitialAdCount
+        val threshold = FirebaseValue.allAppInterstitialAdCountChange
+        val splashCounter = FirebaseValue.interstitialCounterStartSplash
+        val due = if (splashCounter) count >= threshold else (count == 0 || count >= threshold)
+        if (due) {
+            FirebaseValue.rewardedInterstitialAdCount = if (splashCounter) 0 else 1
+            showOrLoad(activity, adIdString)
         } else {
-            if (FirebaseValue.interstitialCounterStartSplash) {
-                startCounterSplashExecute(activity, adIdString)
-            } else {
-                startCounterMainExecute(activity, adIdString)
+            FirebaseValue.rewardedInterstitialAdCount++
+            notifyTerminal(failed = false)
+            if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
+                requestAd(adIdString, activity, onDemand = false)
             }
         }
     }
 
+    /** Shows a rewarded interstitial now (no counter). Use after the user opted in. */
     fun showRewardedInterstitialEveryClick(
         adIdString: String,
         activity: Activity,
         enableAds: Boolean,
         interstitialControllerListener: RewardedInterstitialControllerListener
     ) {
-        mInterstitialControllerListener = interstitialControllerListener
-        markTerminalPending()
-        if (FirebaseValue.ALL_ADS_OFF_ENABLE || !GoogleMobileAdsConsentManager.getInstance(activity).canRequestAds || AdSharedPreference.getInstance(
-                activity
-            ).isAppPurchased || !enableAds || !InternetController.getInstance(activity).isInternetConnected || AdKeys.IS_APP_PAUSE || AdKeys.isShowingOpenAd
-        ) {
-            interstitialControllerListener.onAdClosed()
+        if (!beginFlow(activity, interstitialControllerListener, "showRewardedInterstitialEveryClick")) return
+        if (!enableAds || !AdGate.canShowFullScreen(activity)) {
+            notifyTerminal(failed = false)
+            return
+        }
+        showOrLoad(activity, adIdString)
+    }
+
+    private fun showOrLoad(activity: Activity, placement: String) {
+        when {
+            getReadyAd() != null -> showReadyAd(activity, placement)
+            FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE -> {
+                // Preload mode: the user is told no ad is ready instead of waiting.
+                notifyTerminal(failed = true)
+                requestAd(placement, activity, onDemand = false)
+            }
+
+            else -> requestAd(placement, activity, onDemand = true)
+        }
+    }
+
+    // endregion
+
+    // region show
+
+    private fun showReadyAd(activity: Activity, placement: String) {
+        isShowInProgress = true
+        showStartedAt = AdGate.now()
+        if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE && !FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
+            showFullScreen(activity, placement)
         } else {
-            if (admobInterAd != null) {
-                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, adIdString)
-                    }, 1000)
-                }
-            } else {
-                canRequestAd = true
-                admobInterAd = null
-                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    notifyAdClosedOnce()
-                }
-                loadRewardedAd(adIdString, activity)
-            }
-
+            loadingProgress(activity)
+            handlerAd.postDelayed({ showFullScreen(activity, placement) }, LOADING_DIALOG_MILLIS)
         }
     }
 
-
-    fun android15Support() {
-        if (Build.VERSION.SDK_INT >= 35) {
-            admobInterAd?.setImmersiveMode(true)
+    private fun showFullScreen(activity: Activity, reloadPlacement: String) {
+        dismissLoading()
+        val ad = getReadyAd()
+        if (ad == null || !AdGate.canShowFullScreenNow(activity)) {
+            isShowInProgress = false
+            notifyTerminal(failed = false)
+            return
         }
-    }
-
-    private fun startCounterSplashExecute(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 0
-            if (admobInterAd != null) {
-                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, adIdString)
-                    }, 1000)
-                }
-            } else {
-                if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadRewardedAd(adIdString, activity)
-                } else {
-                    mInterstitialControllerListener?.onAdClosed()
-                }
-            }
-        } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadRewardedAd(adIdString, activity)
-            }
-        }
-    }
-
-    private fun startCounterMainExecute(
-        activity: Activity, adIdString: String
-    ) {
-        if (FirebaseValue.allAppInterstitialAdCount == 0 || FirebaseValue.allAppInterstitialAdCount >= FirebaseValue.allAppInterstitialAdCountChange) {
-            FirebaseValue.allAppInterstitialAdCount = 1
-            if (admobInterAd != null) {
-                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
-                        loadingProgress(activity)
-                        handlerAd.postDelayed({
-                            setAdmobFullScreen(activity, adIdString)
-                        }, 1000)
-                    } else {
-                        setAdmobFullScreen(activity, adIdString)
-                    }
-                } else {
-                    loadingProgress(activity)
-                    handlerAd.postDelayed({
-                        setAdmobFullScreen(activity, adIdString)
-                    }, 1000)
-                }
-            } else {
-                if (!FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadRewardedAd(adIdString, activity)
-                } else {
-                    mInterstitialControllerListener?.onAdClosed()
-                }
-            }
-        } else {
-            FirebaseValue.allAppInterstitialAdCount++
-            mInterstitialControllerListener?.onAdClosed()
-            if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                loadRewardedAd(adIdString, activity)
-            }
-        }
-    }
-
-
-    private fun loadingProgress(activity: Activity) {
-        adLoadingDialog?.dismissAlertDialog()
-        adLoadingDialog = null
-        adLoadingDialog = AdLoadingDialog(activity)
-        adLoadingDialog?.showAlertDialog()
-    }
-
-    var isRewardComplete = false
-
-    private fun setAdmobFullScreen(
-        activity: Activity, adIdString: String
-    ) {
-        android15Support()
-        adLoadingDialog?.dismissAlertDialog()
+        val trackedPlacement = adIdReference.ifEmpty { reloadPlacement }
+        rewardedAd = null
+        adLoadedAt = 0L
         isRewardComplete = false
-        admobInterAd?.let { ad ->
-            ad.onPaidEventListener = AdRevenueTracker.paidEventListener(
-                activity, AdType.REWARDED_INTERSTITIAL, adIdReference, ad.adUnitId
-            ) { ad.responseInfo }
-        }
-        admobInterAd?.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdClicked() {
-                super.onAdClicked()
-                AdClickDurationTracker.startTracking(
-                    activity,
-                    adType = AdType.REWARDED_INTERSTITIAL,
-                    adIdReferenceName = adIdReference
-                )
-            }
 
-            override fun onAdDismissedFullScreenContent() {
-                super.onAdDismissedFullScreenContent()
-                FirebaseValue.IS_INTER_SHOWING = false
-                admobInterAd = null
-                adLoadingDialog?.dismissAlertDialog()
-                mInterstitialControllerListener?.onAdRewardGranted(isRewardComplete)
-                notifyAdClosedOnce()
-                if (iapScreenShow) {
-                    iapScreenShow = false
-                    mInterstitialControllerListener?.onIapShow()
-                }
-                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadRewardedAd(adIdString, activity)
-                }
+        if (Build.VERSION.SDK_INT >= 35) ad.setImmersiveMode(true)
+        ad.onPaidEventListener = AdRevenueTracker.paidEventListener(
+            activity, AdType.REWARDED_INTERSTITIAL, trackedPlacement, ad.adUnitId
+        ) { ad.responseInfo }
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdClicked() {
+                AdClickDurationTracker.startTracking(
+                    activity, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = trackedPlacement
+                )
             }
 
             override fun onAdShowedFullScreenContent() {
-                super.onAdShowedFullScreenContent()
                 FirebaseValue.IS_INTER_SHOWING = true
-                adLoadingDialog?.dismissAlertDialog()
-                admobInterAd = null
+                dismissLoading()
+            }
+
+            override fun onAdDismissedFullScreenContent() {
+                FirebaseValue.IS_INTER_SHOWING = false
+                isShowInProgress = false
+                dismissLoading()
+                if (canDispatchTerminalCallback) {
+                    flowListener?.onAdRewardGranted(isRewardComplete)
+                }
+                notifyTerminal(failed = false)
+                if (AdKeys.iapScreenShow) {
+                    AdKeys.iapScreenShow = false
+                    flowListener?.onIapShow()
+                }
+                if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
+                    requestAd(reloadPlacement, activity, onDemand = false)
+                }
             }
 
             override fun onAdFailedToShowFullScreenContent(p0: AdError) {
-                super.onAdFailedToShowFullScreenContent(p0)
-                AdClickDurationTracker.adRequestFail(
-                    activity,
-                    adType = AdType.REWARDED_INTERSTITIAL,
-                    adIdReferenceName = adIdReference
+                AdClickDurationTracker.adShowFail(
+                    activity, AdType.REWARDED_INTERSTITIAL, trackedPlacement, p0.message
                 )
-                admobInterAd = null
                 FirebaseValue.IS_INTER_SHOWING = false
-                adLoadingDialog?.dismissAlertDialog()
-                canDispatchTerminalCallback = false
-                mInterstitialControllerListener?.onAdFailed()
+                isShowInProgress = false
+                dismissLoading()
+                notifyTerminal(failed = true)
                 if (FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE) {
-                    loadRewardedAd(adIdString, activity)
+                    requestAd(reloadPlacement, activity, onDemand = false)
                 }
             }
         }
-
-        showAdmobAd(activity)
+        try {
+            ad.show(activity) { rewardItem ->
+                isRewardComplete = true
+                flowListener?.onUserEarnedReward(rewardItem.type, rewardItem.amount)
+                AdClickDurationTracker.userEarnedRewardedValue(
+                    activity, rewardItem.type, rewardItem.amount
+                )
+            }
+            AdClickDurationTracker.adShow(
+                activity, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = trackedPlacement
+            )
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                activity,
+                adType = "REWARDED_INTERSTITIAL",
+                stage = "SHOW",
+                placement = trackedPlacement,
+                throwable = e,
+                message = "Rewarded interstitial show failed."
+            )
+            FirebaseValue.IS_INTER_SHOWING = false
+            isShowInProgress = false
+            notifyTerminal(failed = true)
+        }
     }
 
-
+    // endregion
 }

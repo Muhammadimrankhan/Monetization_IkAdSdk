@@ -18,10 +18,13 @@ import com.monetization.ikadplugin.one_time_purchase.ProductsPurchaseHelper
 import com.monetization.ikadplugin.pref.AdSharedPreference
 import com.monetization.ikadplugin.subscription.SubscriptionConstant.isDebug
 import com.monetization.ikadplugin.subscription.SubscriptionHelper
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 object IkAdSdk {
     private var activityRef: WeakReference<Activity>? = null
@@ -81,21 +84,21 @@ object IkAdSdk {
             consentCallback.invoke(consentManager.canRequestAds)
             return
         }
+        // Test-device configuration must be in place before the SDK initializes or loads.
+        if (isDebug && consentVerifyID.isNotEmpty()) {
+            MobileAds.setRequestConfiguration(
+                RequestConfiguration.Builder().setTestDeviceIds(listOf(consentVerifyID)).build()
+            )
+        }
         if (!AdSharedPreference.getInstance(context).isAppPurchased && InternetController.getInstance(context).isInternetConnected
         ) {
-            consentManager.gatherConsent(context) { error ->
+            consentManager.gatherConsent(context) { _ ->
                 if (context.isFinishing || context.isDestroyed) return@gatherConsent
                 initMobileSdk(context.applicationContext)
                 if (consentManager.canRequestAds) {
                     isConsentCheck = true
                 }
                 consentCallback.invoke(consentManager.canRequestAds)
-            }
-
-            if (isDebug) {
-                MobileAds.setRequestConfiguration(
-                    RequestConfiguration.Builder().setTestDeviceIds(listOf(consentVerifyID)).build()
-                )
             }
         } else {
             initMobileSdk(context.applicationContext)
@@ -104,24 +107,34 @@ object IkAdSdk {
 
     }
 
-    fun initMobileSdk(context: Context) {
-        if (GoogleMobileAdsConsentManager.getInstance(context).canRequestAds) {
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    MobileAds.initialize(context)
-                } catch (_: Exception) {
-                } catch (_: ClassNotFoundException) {
-                } catch (_: NoClassDefFoundError) {
-                } catch (_: NoSuchMethodError) {
-                } catch (_: VerifyError) {
-                } catch (_: OutOfMemoryError) {
-                }
-                try {
-                    AudienceNetworkAds.initialize(context)
-                } catch (_: Exception) {
-                }
-            }
+    private val sdkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val isSdkInitialized = AtomicBoolean(false)
 
+    /** Initializes Google Mobile Ads and Meta Audience Network once, off the main thread. */
+    fun initMobileSdk(context: Context) {
+        if (!GoogleMobileAdsConsentManager.getInstance(context).canRequestAds) return
+        if (!isSdkInitialized.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        sdkScope.launch {
+            try {
+                MobileAds.initialize(appContext)
+            } catch (e: Exception) {
+                Log.e(TAG, "MobileAds.initialize failed", e)
+                isSdkInitialized.set(false)
+            } catch (e: LinkageError) {
+                // Missing / incompatible ads classes (e.g. stripped by R8): never crash the app.
+                Log.e(TAG, "MobileAds classes unavailable", e)
+                isSdkInitialized.set(false)
+            }
+            try {
+                AudienceNetworkAds.initialize(appContext)
+            } catch (e: Exception) {
+                Log.e(TAG, "AudienceNetworkAds.initialize failed", e)
+            } catch (e: LinkageError) {
+                Log.e(TAG, "Audience Network classes unavailable", e)
+            }
         }
     }
+
+    private const val TAG = "IkAdSdk"
 }

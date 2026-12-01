@@ -1,7 +1,6 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
-import android.view.View
 import com.google.android.gms.ads.AdView
 import com.monetization.ikadplugin.ads.banner.AdmobBannerAd
 import com.monetization.ikadplugin.ads.collapse.AdmobCollapsibleBannerAd
@@ -11,7 +10,7 @@ import com.monetization.ikadplugin.ads.collapse.AdmobCollapsibleBannerAd
  * (e.g. `main_collapse_banner`).
  *
  * [collapsible] picks the underlying ad class: the collapsible banner (anchored, with the collapse
- * arrow) or the plain adaptive / rectangle banner.
+ * arrow; `isRectangleBanner` does not apply) or the plain adaptive / rectangle banner.
  */
 class BannerAdViewModel(
     placementKey: String,
@@ -29,7 +28,7 @@ class BannerAdViewModel(
             requestKey = requestKey,
             activity = activity,
             allowed = canRequestInlineAd(activity, enable),
-        ) { adFrame ->
+        ) { adFrame, onResult ->
             if (collapsible) {
                 AdmobCollapsibleBannerAd.getInstance().populateAd(
                     adReference = placementKey,
@@ -37,6 +36,8 @@ class BannerAdViewModel(
                     enable = enable,
                     adFrame = adFrame,
                     loadNewAd = loadNewAd,
+                    lifecycleOwner = slotLifecycleOwner,
+                    onResult = onResult,
                 )
             } else {
                 AdmobBannerAd.getInstance().populateBannerAd(
@@ -46,18 +47,13 @@ class BannerAdViewModel(
                     isRectangleBanner = isRectangleBanner,
                     adLayout = adFrame,
                     loadNewAd = loadNewAd,
+                    lifecycleOwner = slotLifecycleOwner,
+                    onResult = onResult,
                 )
             }
         }
     }
-
-    override fun destroyAdView(adView: View) {
-        (adView as? AdView)?.destroy()
-    }
-
-    override fun onCleared() {
-        // Also drops whatever the collapsible class may still be holding as a preload.
-        if (collapsible) AdmobCollapsibleBannerAd.getInstance().destroy()
-        super.onCleared()
-    }
+    // No onCleared override any more: destroying the shared collapsible cache here used to
+    // delete a banner another screen had preloaded. This slot's own banner is destroyed by
+    // InlineAdViewModel.onCleared.
 }

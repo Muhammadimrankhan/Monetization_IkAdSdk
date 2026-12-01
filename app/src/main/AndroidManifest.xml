@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <application
+        android:name=".IkAdPluginAppClass"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -20,6 +21,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Debug QA screens for the ads SDK (use Google test ad units in debug builds). -->
+        <activity
+            android:name=".qa.XmlQaActivity"
+            android:exported="false" />
+        <activity
+            android:name=".qa.ComposeQaActivity"
+            android:exported="false" />
 
     </application>
 
