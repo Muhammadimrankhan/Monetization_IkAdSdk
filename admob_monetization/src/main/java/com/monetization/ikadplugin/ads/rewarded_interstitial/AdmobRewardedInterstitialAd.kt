@@ -13,7 +13,7 @@ import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAd
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdEventCallback
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdPreloader
-import com.monetization.ikadplugin.ads.FullScreenPreloader
+import com.monetization.ikadplugin.ads.NextGenPreloader
 import com.monetization.ikadplugin.ads.onMain
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.ads.AdGate
@@ -67,8 +67,8 @@ class AdmobRewardedInterstitialAd {
 
     /** Next-Gen preloader, used while Firebase preload is on (buffer size from Firebase). */
     private val preloader =
-        FullScreenPreloader("RewardedInterstitial", RewardedInterstitialAdPreloader, FetchConfig::getRewardedInterstitialId).also {
-            it.listener = object : FullScreenPreloader.Listener {
+        NextGenPreloader("RewardedInterstitial", RewardedInterstitialAdPreloader, FetchConfig::getRewardedInterstitialId).also {
+            it.listener = object : NextGenPreloader.Listener {
                 override fun onPreloaded(placement: String) {
                     preloaderContext?.let { ctx ->
                         AdClickDurationTracker.adRequestMatch(

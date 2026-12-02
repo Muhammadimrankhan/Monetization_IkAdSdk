@@ -12,7 +12,9 @@ import com.monetization.ikadplugin.ads.rewarded_interstitial.RewardedInterstitia
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.pref.AdSharedPreference
 import com.monetization.ikadplugin.ads.FirebaseValue
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdPreloader
 import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAdPreloader
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdPreloader
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdPreloader
 
 /** Debug-only screen that drives every XML ad path; results go to [QaLog]. */
@@ -132,6 +134,38 @@ class XmlQaActivity : AppCompatActivity() {
             QaLog.log(
                 "mode=${if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) "preload" else "instant"} " +
                     "inter buffered=$inter (preloader buffer=$interCfg) rewarded buffered=$rewarded"
+            )
+        }
+
+        button("13. Toggle native+banner preload (Firebase)") {
+            val on = !FirebaseValue.NATIVE_PRE_LOAD_ENABLE
+            FirebaseValue.NATIVE_PRE_LOAD_ENABLE = on
+            FirebaseValue.BANNER_PRE_LOAD_ENABLE = on
+            QaLog.log("native/banner mode=${if (on) "NEXT-GEN PRELOADER" else "INSTANT"}")
+        }
+        button("14. Toggle native+banner buffer 1/2 (Firebase)") {
+            val size = if (FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE == 1) 2 else 1
+            FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE = size
+            FirebaseValue.BANNER_PRELOAD_BUFFER_SIZE = size
+            QaLog.log("native/banner buffer size=$size")
+        }
+        button("15. Preload native + banner") {
+            IkAdSdk.nativeController.preLoadNativeAd("home_native", this, true)
+            IkAdSdk.bannerController.loadBannerAd("home_banner", this, true, false)
+            IkAdSdk.collapseBannerController.loadAd("collapse_banner", this, true)
+            QaLog.log("preload native/banner called")
+        }
+        button("16. Native/banner preload status") {
+            fun n(block: () -> Int) = runCatching(block).getOrDefault(-1)
+            val native = n { NativeAdPreloader.getNumAdsAvailable(QaTestIds.NATIVE) }
+            val nativeCfg = runCatching { NativeAdPreloader.getConfiguration(QaTestIds.NATIVE)?.bufferSize }.getOrNull()
+            val banner = n { BannerAdPreloader.getNumAdsAvailable("adaptive|${QaTestIds.BANNER}") }
+            val bannerCfg = runCatching { BannerAdPreloader.getConfiguration("adaptive|${QaTestIds.BANNER}")?.bufferSize }.getOrNull()
+            val collapse = n { BannerAdPreloader.getNumAdsAvailable("collapsible|${QaTestIds.COLLAPSIBLE_BANNER}") }
+            QaLog.log(
+                "mode=${if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE) "preload" else "instant"} " +
+                    "native buffered=$native (buffer=$nativeCfg) banner buffered=$banner " +
+                    "(buffer=$bannerCfg) collapsible buffered=$collapse"
             )
         }
 

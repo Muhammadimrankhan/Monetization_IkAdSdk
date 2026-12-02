@@ -13,11 +13,14 @@ import com.google.android.libraries.ads.mobile.sdk.banner.AdSize
 import com.google.android.libraries.ads.mobile.sdk.banner.AdView
 import com.google.android.libraries.ads.mobile.sdk.banner.BannerAd
 import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdPreloader
 import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdRefreshCallback
 import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdRequest
 import com.google.android.libraries.ads.mobile.sdk.common.AdLoadCallback
 import com.google.android.libraries.ads.mobile.sdk.common.AdValue
 import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
+import com.monetization.ikadplugin.ads.NextGen
+import com.monetization.ikadplugin.ads.NextGenPreloader
 import com.monetization.ikadplugin.ads.onMain
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.R
@@ -41,6 +44,13 @@ import java.lang.ref.WeakReference
  *   that preloaded it, and it is re-pointed to the activity that shows it.
  * - A displayed banner is destroyed with its screen (Next-Gen pauses and resumes it itself).
  * - Auto-refresh of a displayed banner never puts it back into the cache.
+ *
+ * Preload mode (Firebase BANNER_PRE_LOAD_ENABLE, off by default): banners come from the
+ * Next-Gen [BannerAdPreloader], one preloader per ad unit and size kind, each keeping
+ * BANNER_PRELOAD_BUFFER_SIZE banners ready and refilling itself after every show. A frame with
+ * nothing buffered shows the shimmer and gets the next preloaded banner; if the preloader
+ * fails or cannot start, it falls back to an instant load. Switching the flag off destroys
+ * the preloaders and goes back to instant loading.
  */
 internal class BannerEngine(private val collapsible: Boolean) {
 
@@ -64,6 +74,111 @@ internal class BannerEngine(private val collapsible: Boolean) {
     private var activeFrameLoads = 0
 
     private val adType = AdType.BANNER
+
+    // region preload mode (Next-Gen preloader)
+
+    private val usePreloader: Boolean get() = FirebaseValue.BANNER_PRE_LOAD_ENABLE
+
+    /** Application context for preloader analytics and paid events (no activity is kept). */
+    private var preloaderContext: android.content.Context? = null
+
+    /** One preloader per size kind, so a frame never gets a banner of another size. */
+    private val preloaders = HashMap<String, NextGenPreloader<BannerAd>>()
+
+    /** Frames showing the shimmer until the preloader has a banner of their size. */
+    private val preloaderWaiters = mutableListOf<FrameRequest>()
+
+    private fun preloadId(placement: String, isRectangle: Boolean) =
+        "${sizeKind(isRectangle)}|${FetchConfig.getBannerId(placement)}"
+
+    private fun preloaderFor(isRectangle: Boolean): NextGenPreloader<BannerAd> =
+        preloaders.getOrPut(sizeKind(isRectangle)) {
+            NextGenPreloader("Banner-${sizeKind(isRectangle)}", BannerAdPreloader) {
+                preloadId(it, isRectangle)
+            }.also {
+                it.listener = object : NextGenPreloader.Listener {
+                    override fun onPreloaded(placement: String) {
+                        preloaderContext?.let { ctx ->
+                            AdClickDurationTracker.adRequestMatch(
+                                ctx, adType = adType, adIdReferenceName = placement
+                            )
+                        }
+                        serveWaiters(isRectangle)
+                    }
+
+                    override fun onPreloadFailed(placement: String) {
+                        preloaderContext?.let { ctx ->
+                            AdClickDurationTracker.adRequestFail(
+                                ctx, adType = adType, adIdReferenceName = placement
+                            )
+                        }
+                        serveWaiters(isRectangle)
+                        fallbackWaitersToInstant(isRectangle)
+                    }
+                }
+            }
+        }
+
+    /**
+     * Keeps the preloader of this size in sync with Firebase: starts it, restarts it on a new
+     * buffer size or banner width, or stops every preloader when preload mode is off.
+     * @return true while preload mode is on.
+     */
+    private fun syncPreloader(placement: String, activity: Activity, isRectangle: Boolean): Boolean {
+        if (!usePreloader) {
+            preloaders.values.forEach { it.stopAll() }
+            return false
+        }
+        val appContext = activity.applicationContext
+        preloaderContext = appContext
+        val adId = FetchConfig.getBannerId(placement)
+        // The size is read only after init (inside the SDK-ready block), like every SDK object.
+        preloaderFor(isRectangle).ensureStarted(
+            appContext, placement, preloadId(placement, isRectangle), adId,
+            FirebaseValue.BANNER_PRELOAD_BUFFER_SIZE,
+            buildRequest = { bannerRequest(adId, bannerSize(activity, isRectangle)) },
+            sameRequest = { (it as? BannerAdRequest)?.adSize == bannerSize(activity, isRectangle) },
+            // Posted: a synchronous failure must not run before the caller queued its frame.
+            onStartFailed = { NextGen.post { fallbackWaitersToInstant(isRectangle) } }
+        )
+        return true
+    }
+
+    /** A buffered banner of this size, wrapped in an AdView for [activity]. */
+    private fun takePreloaded(placement: String, activity: Activity, isRectangle: Boolean): AdView? {
+        val (ad, _) = preloaderFor(isRectangle).take(placement) ?: return null
+        return try {
+            val adView = AdView(MutableContextWrapper(activity))
+            adView.registerBannerAd(ad, activity)
+            setCallbacks(
+                ad, adView, activity.applicationContext, placement, FetchConfig.getBannerId(placement)
+            )
+            adView
+        } catch (e: Exception) {
+            AdGate.logWarn("Preloaded banner could not be shown", e)
+            ad.destroy()
+            null
+        }
+    }
+
+    private fun serveWaiters(isRectangle: Boolean) {
+        preloaderWaiters.removeAll { !isCurrent(it) }
+        val iterator = preloaderWaiters.filter { it.isRectangle == isRectangle }.iterator()
+        while (iterator.hasNext()) {
+            val request = iterator.next()
+            val adView = takePreloaded(request.placement, request.activity, isRectangle) ?: return
+            preloaderWaiters.remove(request)
+            deliver(request, adView)
+        }
+    }
+
+    private fun fallbackWaitersToInstant(isRectangle: Boolean) {
+        val waiting = preloaderWaiters.filter { it.isRectangle == isRectangle }
+        preloaderWaiters.removeAll(waiting)
+        waiting.filter { isCurrent(it) }.forEach { loadForFrame(it) }
+    }
+
+    // endregion
 
     // region keys and cache
 
@@ -112,15 +227,17 @@ internal class BannerEngine(private val collapsible: Boolean) {
 
     fun hasAd(): Boolean {
         dropExpired()
-        return cache.isNotEmpty()
+        return cache.isNotEmpty() || (usePreloader && preloaders.values.any { it.hasAd() })
     }
 
-    fun hasAdOrLoading(): Boolean = hasAd() || preloadsInFlight.isNotEmpty() || activeFrameLoads > 0
+    fun hasAdOrLoading(): Boolean = hasAd() || preloadsInFlight.isNotEmpty() || activeFrameLoads > 0 ||
+        (usePreloader && preloaders.values.any { it.isActive })
 
-    /** Destroys every cached (not displayed) banner. */
+    /** Destroys every cached (not displayed) banner, including the preloader buffers. */
     fun clearCache() {
         cache.values.forEach { it.adView.destroy() }
         cache.clear()
+        preloaders.values.forEach { it.stopAll() }
     }
 
     // endregion
@@ -157,30 +274,10 @@ internal class BannerEngine(private val collapsible: Boolean) {
         // built earlier can throw in the Next-Gen SDK.
         IkAdSdk.whenSdkReady(appContext, onUnavailable = onUnavailable) {
             val adView = AdView(MutableContextWrapper(activity))
-            val requestBuilder = BannerAdRequest.Builder(adId, bannerSize(activity, isRectangle))
-            if (collapsible) {
-                requestBuilder.setGoogleExtrasBundle(Bundle().apply { putString("collapsible", "bottom") })
-            }
-            adView.loadAd(requestBuilder.build(), object : AdLoadCallback<BannerAd> {
+            val request = bannerRequest(adId, bannerSize(activity, isRectangle))
+            adView.loadAd(request, object : AdLoadCallback<BannerAd> {
                 override fun onAdLoaded(ad: BannerAd) {
-                    // A banner already on screen keeps auto-refreshing: stop it once the user is
-                    // premium (or ads are switched off) instead of serving ads until the screen closes.
-                    ad.bannerAdRefreshCallback = object : BannerAdRefreshCallback {
-                        override fun onAdRefreshed() = onMain { removeIfAdsOff(adView) }
-                    }
-                    ad.adEventCallback = object : BannerAdEventCallback {
-                        override fun onAdPaid(value: AdValue) {
-                            AdRevenueTracker.onPaid(
-                                appContext, adType, placement, adId, value, ad.getResponseInfo()
-                            )
-                        }
-
-                        override fun onAdClicked() = onMain {
-                            AdClickDurationTracker.startTracking(
-                                appContext, adType = adType, adIdReferenceName = placement
-                            )
-                        }
-                    }
+                    setCallbacks(ad, adView, appContext, placement, adId)
                     onMain {
                         AdClickDurationTracker.adRequestMatch(
                             appContext, adType = adType, adIdReferenceName = placement
@@ -196,6 +293,42 @@ internal class BannerEngine(private val collapsible: Boolean) {
                     onFailed(adView)
                 }
             })
+        }
+    }
+
+    /** Built only once the SDK is initialized (requests built earlier can throw). */
+    private fun bannerRequest(adId: String, size: AdSize): BannerAdRequest {
+        val builder = BannerAdRequest.Builder(adId, size)
+        if (collapsible) {
+            builder.setGoogleExtrasBundle(Bundle().apply { putString("collapsible", "bottom") })
+        }
+        return builder.build()
+    }
+
+    private fun setCallbacks(
+        ad: BannerAd,
+        adView: AdView,
+        appContext: android.content.Context,
+        placement: String,
+        adId: String
+    ) {
+        // A banner already on screen keeps auto-refreshing: stop it once the user is
+        // premium (or ads are switched off) instead of serving ads until the screen closes.
+        ad.bannerAdRefreshCallback = object : BannerAdRefreshCallback {
+            override fun onAdRefreshed() = onMain { removeIfAdsOff(adView) }
+        }
+        ad.adEventCallback = object : BannerAdEventCallback {
+            override fun onAdPaid(value: AdValue) {
+                AdRevenueTracker.onPaid(
+                    appContext, adType, placement, adId, value, ad.getResponseInfo()
+                )
+            }
+
+            override fun onAdClicked() = onMain {
+                AdClickDurationTracker.startTracking(
+                    appContext, adType = adType, adIdReferenceName = placement
+                )
+            }
         }
     }
 
@@ -347,6 +480,7 @@ internal class BannerEngine(private val collapsible: Boolean) {
     fun preload(placement: String, activity: Activity, enable: Boolean, isRectangle: Boolean) {
         try {
             if (!enable || !AdGate.canRequestAds(activity)) return
+            if (syncPreloader(placement, activity, isRectangle)) return // the SDK keeps the buffer full
             dropExpired()
             val key = key(placement, isRectangle)
             if (cache.containsKey(key) || preloadsInFlight.containsKey(key)) return
@@ -405,6 +539,21 @@ internal class BannerEngine(private val collapsible: Boolean) {
                 attach(request, cached)
                 return
             }
+            if (syncPreloader(placement, activity, isRectangle)) {
+                val preloaded = takePreloaded(placement, activity, isRectangle)
+                if (preloaded != null) {
+                    attach(request, preloaded)
+                    return
+                }
+                NativeShimmerEffect.addBannerShimmerLayout(frame, activity, !collapsible && isRectangle)
+                preloaderWaiters.add(request) // served by onPreloaded, or falls back to instant
+                // The SDK refills a used buffer only after a delay (~10 s): don't keep the
+                // frame on the shimmer that long.
+                NextGen.postDelayed(PRELOADER_WAIT_MILLIS, Runnable {
+                    if (preloaderWaiters.remove(request) && isCurrent(request)) loadForFrame(request)
+                })
+                return
+            }
             NativeShimmerEffect.addBannerShimmerLayout(frame, activity, !collapsible && isRectangle)
             val preload = preloadInFlightFor(placement, isRectangle)
             if (preload != null) {
@@ -429,5 +578,8 @@ internal class BannerEngine(private val collapsible: Boolean) {
 
     private companion object {
         const val STALE_LOAD_MILLIS = 60_000L
+
+        /** How long a frame waits for the preloader before loading its own banner. */
+        const val PRELOADER_WAIT_MILLIS = 5_000L
     }
 }

@@ -12,6 +12,14 @@ object FirebaseValue {
     /** Next-Gen preloader buffer sizes (used only while the matching PRE_LOAD flag is on). */
     var INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
     var REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
+
+    /** Native preload mode (Next-Gen preloader). Off = instant loading (default). */
+    var NATIVE_PRE_LOAD_ENABLE = false
+    var NATIVE_PRELOAD_BUFFER_SIZE = 1
+
+    /** Banner preload mode: anchored, rectangle and collapsible banners. Off = instant (default). */
+    var BANNER_PRE_LOAD_ENABLE = false
+    var BANNER_PRELOAD_BUFFER_SIZE = 1
     var everyNativeCtaColorChangeEnable = false
     var everyNativeCtaColorList = mutableListOf<GradientColors>()
     var ALL_ADS_OFF_ENABLE = false

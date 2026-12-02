@@ -46,6 +46,12 @@ object FetchConfig {
             adsConfig.interstitialPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
         FirebaseValue.REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE =
             adsConfig.rewardedInterstitialPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
+        FirebaseValue.NATIVE_PRE_LOAD_ENABLE = adsConfig.nativePreloadEnable
+        FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE =
+            adsConfig.nativePreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
+        FirebaseValue.BANNER_PRE_LOAD_ENABLE = adsConfig.bannerPreloadEnable
+        FirebaseValue.BANNER_PRELOAD_BUFFER_SIZE =
+            adsConfig.bannerPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
         FirebaseValue.everyNativeCtaColorChangeEnable = adsConfig.everyNativeCtaColorChangeEnable
         FirebaseValue.everyNativeCtaColorList.addAll(adsConfig.everyNativeCtaColor)
         FirebaseValue.darkTheme = adsConfig.darkTheme

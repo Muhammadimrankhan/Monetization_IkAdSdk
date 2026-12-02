@@ -2,7 +2,6 @@ package com.monetization.ikadplugin.ads
 
 import android.content.Context
 import android.util.Log
-import com.google.android.libraries.ads.mobile.sdk.common.Ad
 import com.google.android.libraries.ads.mobile.sdk.common.AdPreloader
 import com.google.android.libraries.ads.mobile.sdk.common.AdRequest
 import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
@@ -12,23 +11,25 @@ import com.google.android.libraries.ads.mobile.sdk.common.ResponseInfo
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 
 /**
- * Wraps a GMA Next-Gen full-screen preloader (interstitial, rewarded interstitial) for the
+ * Wraps a GMA Next-Gen preloader (interstitial, rewarded interstitial, native, banner) for the
  * "preload" mode a controller enables from Firebase.
  *
- * - One preloader per ad unit (the preload ID is the ad unit ID), so placements that share an
- *   ad unit share its buffer. The SDK refills the buffer itself after every [take].
- * - The buffer size comes from Firebase; a different size restarts that preloader.
+ * - One preloader per preload ID. Full-screen and native formats use the ad unit ID; banners
+ *   prefix it with the banner size kind. Placements that share an ID share its buffer, and the
+ *   SDK refills the buffer itself after every [take].
+ * - The buffer size comes from Firebase; a different size (or a different request, such as a
+ *   new banner width) restarts that preloader.
  * - [stopAll] is used when Firebase switches the controller back to instant loading.
  * - Listener calls always run on the main thread *after* the SDK callback returned: the SDK
  *   forbids calling pollAd / start / destroy from inside its preload callbacks.
  *
  * Main thread only.
  */
-internal class FullScreenPreloader<T : Ad>(
+internal class NextGenPreloader<T : Any>(
     private val tag: String,
     private val sdk: AdPreloader<T>,
-    /** Ad unit of a placement (the preload ID), from the remote network ID config. */
-    private val adUnitFor: (String) -> String
+    /** Preload ID of a placement (ad unit, from the remote network ID config). */
+    private val preloadIdFor: (String) -> String
 ) {
 
     interface Listener {
@@ -39,23 +40,40 @@ internal class FullScreenPreloader<T : Ad>(
         fun onPreloadFailed(placement: String)
     }
 
-    /** preload ID (ad unit ID) -> placement that started it. */
+    /** preload ID -> placement that started it. */
     private val placements = LinkedHashMap<String, String>()
 
     var listener: Listener? = null
 
     val isActive: Boolean get() = placements.isNotEmpty()
 
-    /**
-     * Starts (or restarts, when the buffer size changed) the preloader for [adUnitId].
-     * @return false when the SDK refused to start it, so the caller can fall back to a
-     * single instant load.
-     */
+    /** Full-screen formats: the preload ID is the ad unit ID and the request is a plain one. */
     fun ensureStarted(
         context: Context,
         placement: String,
         adUnitId: String,
         bufferSize: Int,
+        onStartFailed: () -> Unit
+    ) = ensureStarted(
+        context, placement, adUnitId, adUnitId, bufferSize,
+        buildRequest = { AdRequest.Builder(adUnitId).build() },
+        onStartFailed = onStartFailed
+    )
+
+    /**
+     * Starts the preloader for [preloadId], or restarts it when the buffer size changed or
+     * [sameRequest] says the running request no longer fits (e.g. another banner width).
+     * [buildRequest] runs only after the SDK is initialized. [onStartFailed] runs when the
+     * SDK is unavailable or refused to start, so the caller can fall back to an instant load.
+     */
+    fun ensureStarted(
+        context: Context,
+        placement: String,
+        preloadId: String,
+        adUnitId: String,
+        bufferSize: Int,
+        buildRequest: () -> AdRequest,
+        sameRequest: (AdRequest) -> Boolean = { true },
         onStartFailed: () -> Unit
     ) {
         if (adUnitId.isBlank()) {
@@ -63,18 +81,20 @@ internal class FullScreenPreloader<T : Ad>(
             return
         }
         IkAdSdk.whenSdkReady(context, onUnavailable = onStartFailed) {
-            val current = sdk.getConfiguration(adUnitId)
-            if (current != null && current.bufferSize == bufferSize) {
-                placements.putIfAbsent(adUnitId, placement)
+            val current = safe(null) { sdk.getConfiguration(preloadId) }
+            if (current != null && current.bufferSize == bufferSize && sameRequest(current.request)) {
+                placements.putIfAbsent(preloadId, placement)
                 return@whenSdkReady
             }
-            if (current != null) sdk.destroy(adUnitId) // buffer size changed remotely
-            val config = PreloadConfiguration(AdRequest.Builder(adUnitId).build(), bufferSize)
-            val started = sdk.start(adUnitId, config, callback)
+            if (current != null) safe(false) { sdk.destroy(preloadId) } // changed remotely
+            val started = safe(false) {
+                sdk.start(preloadId, PreloadConfiguration(buildRequest(), bufferSize), callback)
+            }
             if (started) {
-                placements[adUnitId] = placement
+                placements[preloadId] = placement
                 Log.d(TAG, "$tag preloader started: $placement (buffer $bufferSize)")
             } else {
+                placements.remove(preloadId)
                 Log.w(TAG, "$tag preloader refused to start for $placement")
                 onStartFailed()
             }
@@ -88,14 +108,14 @@ internal class FullScreenPreloader<T : Ad>(
     }
 
     /**
-     * Polls an ad, preferring [placement]'s own ad unit. Returns the ad and the placement to
+     * Polls an ad, preferring [placement]'s own preload ID. Returns the ad and the placement to
      * report the show under: the placement showing it (a buffer is shared by every placement
      * of an ad unit, so the one that started the preloader says nothing about this show).
      */
     fun take(placement: String): Pair<T, String>? {
         if (!IkAdSdk.isSdkReady) return null
         val preferred = placements.entries.firstOrNull { it.value == placement }?.key
-            ?: adUnitFor(placement).takeIf { placements.containsKey(it) }
+            ?: preloadIdFor(placement).takeIf { placements.containsKey(it) }
         val order = listOfNotNull(preferred) + placements.keys.filter { it != preferred }
         for (id in order) {
             val ad = safe(null) { sdk.pollAd(id) } ?: continue
@@ -103,7 +123,6 @@ internal class FullScreenPreloader<T : Ad>(
         }
         return null
     }
-
 
     fun stopAll() {
         if (placements.isEmpty()) return
@@ -118,6 +137,7 @@ internal class FullScreenPreloader<T : Ad>(
         }
 
         override fun onAdFailedToPreload(preloadId: String, adError: LoadAdError) {
+            Log.w(TAG, "$tag preload failed for $preloadId: ${adError.code} ${adError.message}")
             NextGen.post { placements[preloadId]?.let { listener?.onPreloadFailed(it) } }
         }
     }

@@ -412,6 +412,10 @@ FetchConfig.assignRemoteConfigValues(adsConfig)
 | `openAdBeforeActivityShowEnable` | `Boolean` | `false` | See the app open section. |
 | `interstitialPreloadBufferSize` | `Int` | `1` | Ads kept ready by the interstitial preloader (preload mode only). Clamped to 1..5. A new value restarts the preloader on the next request. |
 | `rewardedInterstitialPreloadBufferSize` | `Int` | `1` | Same, for rewarded interstitials. |
+| `nativePreloadEnable` | `Boolean` | `false` | `true`: native ads come from the Next-Gen **preloader**, which keeps `nativePreloadBufferSize` ads ready per ad unit and refills itself after every show. A frame with nothing buffered shows the shimmer and gets the next preloaded ad; if the preloader fails it falls back to an instant load. `false`: instant mode (the previous behaviour). Switching it off stops the preloaders on the next native call. |
+| `nativePreloadBufferSize` | `Int` | `1` | Native ads kept ready per ad unit (preload mode only). Clamped to 1..5. |
+| `bannerPreloadEnable` | `Boolean` | `false` | Same as `nativePreloadEnable`, for the anchored, rectangle and collapsible banners (one preloader per ad unit and banner size). |
+| `bannerPreloadBufferSize` | `Int` | `1` | Banners kept ready per ad unit and size (preload mode only). Clamped to 1..5. |
 
 > All of these land on the mutable singleton `FirebaseValue`. You can also flip a single value at
 > runtime (e.g. `FirebaseValue.ALL_ADS_OFF_ENABLE = true`) without rebuilding the whole config.

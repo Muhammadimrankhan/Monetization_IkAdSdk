@@ -9,9 +9,13 @@ import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
 import com.google.android.libraries.ads.mobile.sdk.common.VideoOptions
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAd
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdLoadResult
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdLoader
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdLoaderCallback
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdPreloader
 import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdRequest
+import com.monetization.ikadplugin.ads.NextGen
+import com.monetization.ikadplugin.ads.NextGenPreloader
 import com.monetization.ikadplugin.ads.onMain
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.R
@@ -37,6 +41,12 @@ import com.monetization.ikadplugin.pref.AdSharedPreference
  * - An ad that arrives after its screen was destroyed is destroyed, never shown.
  * - When ads are off (premium, kill switch, no consent, offline) the frame is hidden.
  * - Cached ads expire after one hour.
+ *
+ * Preload mode (Firebase NATIVE_PRE_LOAD_ENABLE, off by default): ads come from the Next-Gen
+ * [NativeAdPreloader], which keeps NATIVE_PRELOAD_BUFFER_SIZE ads ready per ad unit and refills
+ * itself after every show. A frame with nothing buffered shows the shimmer and gets the next
+ * preloaded ad; if the preloader fails or cannot start, it falls back to an instant load.
+ * Switching the flag off destroys the preloaders and goes back to instant loading.
  */
 class AdmobNativeAd {
 
@@ -51,6 +61,9 @@ class AdmobNativeAd {
         }
 
         private const val STALE_LOAD_MILLIS = 60_000L
+
+        /** How long a frame waits for the preloader before loading its own ad. */
+        private const val PRELOADER_WAIT_MILLIS = 5_000L
     }
 
     private class CachedAd(val ad: NativeAd, val loadedAt: Long)
@@ -74,6 +87,87 @@ class AdmobNativeAd {
     private val preloadsInFlight = HashMap<String, Long>()
     private val preloadWaiters = HashMap<String, MutableList<FrameRequest>>()
     private var activeFrameLoads = 0
+
+    // region preload mode (Next-Gen preloader)
+
+    private val usePreloader: Boolean get() = FirebaseValue.NATIVE_PRE_LOAD_ENABLE
+
+    /** Application context for preloader analytics and paid events (no activity is kept). */
+    private var preloaderContext: Context? = null
+
+    /** Frames showing the shimmer until the preloader has an ad. */
+    private val preloaderWaiters = mutableListOf<FrameRequest>()
+
+    private val preloader = NextGenPreloader("Native", NativeAdPreloader, FetchConfig::getNativeId).also {
+        it.listener = object : NextGenPreloader.Listener {
+            override fun onPreloaded(placement: String) {
+                preloaderContext?.let { ctx ->
+                    AdClickDurationTracker.adRequestMatch(
+                        ctx, adType = AdType.NATIVE, adIdReferenceName = placement
+                    )
+                }
+                serveWaiters()
+            }
+
+            override fun onPreloadFailed(placement: String) {
+                preloaderContext?.let { ctx ->
+                    AdClickDurationTracker.adRequestFail(
+                        ctx, adType = AdType.NATIVE, adIdReferenceName = placement
+                    )
+                }
+                serveWaiters()
+                fallbackWaitersToInstant() // nothing buffered: don't leave frames on the shimmer
+            }
+        }
+    }
+
+    /**
+     * Keeps the preloader in sync with Firebase: starts it, restarts it on a new buffer size,
+     * or stops every preloader when preload mode is off.
+     * @return true while preload mode is on.
+     */
+    private fun syncPreloader(placement: String, context: Context): Boolean {
+        if (!usePreloader) {
+            preloader.stopAll()
+            return false
+        }
+        preloaderContext = context.applicationContext
+        val adId = FetchConfig.getNativeId(placement)
+        preloader.ensureStarted(
+            context, placement, adId, adId, FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE,
+            buildRequest = { nativeRequest(adId) },
+            // Posted: a synchronous failure must not run before the caller queued its frame.
+            onStartFailed = { NextGen.post { fallbackWaitersToInstant() } }
+        )
+        return true
+    }
+
+    /** A buffered ad for [placement] (its own ad unit first), with its event callbacks set. */
+    private fun takePreloaded(placement: String): NativeAd? {
+        val (result, _) = preloader.take(placement) ?: return null
+        val ad = (result as? NativeAdLoadResult.NativeAdSuccess)?.ad ?: return null
+        val context = preloaderContext ?: return ad
+        setEventCallback(ad, context, placement, FetchConfig.getNativeId(placement))
+        return ad
+    }
+
+    private fun serveWaiters() {
+        preloaderWaiters.removeAll { !isCurrent(it) }
+        while (preloaderWaiters.isNotEmpty()) {
+            val request = preloaderWaiters.first()
+            val ad = takePreloaded(request.placement) ?: return
+            preloaderWaiters.removeAt(0)
+            deliver(request, ad)
+        }
+    }
+
+    private fun fallbackWaitersToInstant() {
+        val waiting = preloaderWaiters.filter { isCurrent(it) }
+        preloaderWaiters.clear()
+        waiting.forEach { loadForFrame(it) }
+    }
+
+    // endregion
 
     // region cache
 
@@ -110,12 +204,13 @@ class AdmobNativeAd {
     }
 
     fun hasLargeAdOrLoading(): Boolean {
-        return hasLargeAd() || preloadInFlightFor("") != null || activeFrameLoads > 0
+        return hasLargeAd() || preloadInFlightFor("") != null || activeFrameLoads > 0 ||
+            (usePreloader && preloader.isActive)
     }
 
     fun hasLargeAd(): Boolean {
         dropExpired()
-        return cache.isNotEmpty()
+        return cache.isNotEmpty() || (usePreloader && preloader.hasAd())
     }
 
     /**
@@ -128,15 +223,37 @@ class AdmobNativeAd {
         dropExpired()
     }
 
-    /** Destroys every preloaded (not displayed) native ad. */
+    /** Destroys every preloaded (not displayed) native ad, including the preloader buffers. */
     fun clearNativeCache() {
         cache.values.forEach { it.ad.destroy() }
         cache.clear()
+        preloader.stopAll()
     }
 
     // endregion
 
     // region loading
+
+    private fun nativeRequest(adId: String): NativeAdRequest =
+        NativeAdRequest.Builder(adId, listOf(NativeAd.NativeAdType.NATIVE))
+            .setVideoOptions(VideoOptions.Builder().setStartMuted(true).build())
+            .build()
+
+    private fun setEventCallback(nativeAd: NativeAd, context: Context, placement: String, adId: String) {
+        nativeAd.adEventCallback = object : NativeAdEventCallback {
+            override fun onAdPaid(value: AdValue) {
+                AdRevenueTracker.onPaid(
+                    context, AdType.NATIVE, placement, adId, value, nativeAd.getResponseInfo()
+                )
+            }
+
+            override fun onAdClicked() = onMain {
+                AdClickDurationTracker.startTracking(
+                    context, adType = AdType.NATIVE, adIdReferenceName = placement
+                )
+            }
+        }
+    }
 
     /** Loads one native ad. [onLoaded] / [onFailed] run on the main thread. */
     private fun load(
@@ -157,24 +274,9 @@ class AdmobNativeAd {
         }
         IkAdSdk.whenSdkReady(context, onUnavailable = onLoadFailed) {
             // Built only once the SDK is initialized (requests built earlier can throw).
-            val request = NativeAdRequest.Builder(adId, listOf(NativeAd.NativeAdType.NATIVE))
-                .setVideoOptions(VideoOptions.Builder().setStartMuted(true).build())
-                .build()
-            NativeAdLoader.load(request, object : NativeAdLoaderCallback {
+            NativeAdLoader.load(nativeRequest(adId), object : NativeAdLoaderCallback {
                 override fun onNativeAdLoaded(nativeAd: NativeAd) {
-                    nativeAd.adEventCallback = object : NativeAdEventCallback {
-                        override fun onAdPaid(value: AdValue) {
-                            AdRevenueTracker.onPaid(
-                                context, AdType.NATIVE, placement, adId, value, nativeAd.getResponseInfo()
-                            )
-                        }
-
-                        override fun onAdClicked() = onMain {
-                            AdClickDurationTracker.startTracking(
-                                context, adType = AdType.NATIVE, adIdReferenceName = placement
-                            )
-                        }
-                    }
+                    setEventCallback(nativeAd, context, placement, adId)
                     onMain {
                         AdClickDurationTracker.adRequestMatch(
                             context, adType = AdType.NATIVE, adIdReferenceName = placement
@@ -183,7 +285,10 @@ class AdmobNativeAd {
                     }
                 }
 
-                override fun onAdFailedToLoad(adError: LoadAdError) = onMain(onLoadFailed)
+                override fun onAdFailedToLoad(adError: LoadAdError) {
+                    android.util.Log.w("IkAdSdk", "Native load failed for $placement: ${adError.code} ${adError.message}")
+                    onMain(onLoadFailed)
+                }
             })
         }
     }
@@ -191,6 +296,7 @@ class AdmobNativeAd {
     fun preLoadNativeAd(adIdNativeReference: String, context: Context, enable: Boolean) {
         try {
             if (!enable || !AdGate.canRequestAds(context)) return
+            if (syncPreloader(adIdNativeReference, context)) return // the SDK keeps the buffer full
             dropExpired()
             if (cache.containsKey(adIdNativeReference)) return
             if (preloadsInFlight.containsKey(adIdNativeReference)) return
@@ -337,6 +443,21 @@ class AdmobNativeAd {
             val cached = takeCachedAd(request.placement)
             if (cached != null) {
                 display(request, cached)
+                return
+            }
+            if (syncPreloader(request.placement, request.context)) {
+                val preloaded = takePreloaded(request.placement)
+                if (preloaded != null) {
+                    display(request, preloaded)
+                    return
+                }
+                addShimmerLayout(request.frame, request.adViewType, request.context)
+                preloaderWaiters.add(request) // served by onPreloaded, or falls back to instant
+                // The SDK refills a used buffer only after a delay (~10 s): don't keep the
+                // frame on the shimmer that long.
+                NextGen.postDelayed(PRELOADER_WAIT_MILLIS, Runnable {
+                    if (preloaderWaiters.remove(request) && isCurrent(request)) loadForFrame(request)
+                })
                 return
             }
             addShimmerLayout(request.frame, request.adViewType, request.context)
