@@ -25,5 +25,10 @@ data class AdsConfig(
     val everyNativeCtaColorChangeEnable: Boolean = false,
     val everyNativeCtaColor: List<GradientColors> = emptyList(),
     val darkTheme: Boolean = false,
-    val openAdBeforeActivityShowEnable: Boolean = false
+    val openAdBeforeActivityShowEnable: Boolean = false,
+    // New fields go last so positional AdsConfig(...) calls in host apps keep compiling.
+    /** Ads the Next-Gen preloader keeps ready per interstitial ad unit (preload mode only). */
+    val interstitialPreloadBufferSize: Int = 1,
+    /** Ads the Next-Gen preloader keeps ready per rewarded interstitial ad unit (preload mode only). */
+    val rewardedInterstitialPreloadBufferSize: Int = 1
 )

@@ -12,6 +12,8 @@ import com.google.android.libraries.ads.mobile.sdk.common.FullScreenContentError
 import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
 import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAd
 import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAdPreloader
+import com.monetization.ikadplugin.ads.FullScreenPreloader
 import com.monetization.ikadplugin.ads.onMain
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.ads.AdGate
@@ -58,6 +60,39 @@ class AdmobInterstitialAd {
     }
 
     private val handlerAd: Handler = Handler(Looper.getMainLooper())
+
+    /** Application context for preloader analytics (no activity is needed or kept). */
+    private var preloaderContext: Context? = null
+
+    /** Next-Gen preloader, used while Firebase preload is on (buffer size from Firebase). */
+    private val preloader = FullScreenPreloader("Interstitial", InterstitialAdPreloader, FetchConfig::getInterstitialId).also {
+        it.listener = object : FullScreenPreloader.Listener {
+            override fun onPreloaded(placement: String) {
+                preloaderContext?.let { ctx ->
+                    AdClickDurationTracker.adRequestMatch(
+                        ctx, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                    )
+                }
+                onSplashAdAvailable()
+                if (pendingShowPlacement != null && isHandlerRunningInstant) deliverOnDemand()
+            }
+
+            override fun onPreloadFailed(placement: String) {
+                preloaderContext?.let { ctx ->
+                    AdClickDurationTracker.adRequestFail(
+                        ctx, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                    )
+                }
+                if (hasReadyAd()) return // a refill failed, but an ad is still buffered
+                onSplashAdFailed()
+                if (isHandlerRunningInstant) {
+                    removeCallBacksInstant()
+                    dismissLoading()
+                    notifyAdClosedOnce()
+                }
+            }
+        }
+    }
 
     // Cached ad
     private var admobInterAd: InterstitialAd? = null
@@ -135,7 +170,8 @@ class AdmobInterstitialAd {
 
     private fun currentActivity(): Activity? = activityRef?.get()?.takeIf { AdGate.isAlive(it) }
 
-    private fun getReadyAd(): InterstitialAd? {
+    /** Ad from an instant (single) load, if still fresh. */
+    private fun cachedAd(): InterstitialAd? {
         val ad = admobInterAd ?: return null
         if (!AdGate.isFresh(adLoadedAt)) {
             // Interstitials must be shown within an hour of loading.
@@ -144,6 +180,24 @@ class AdmobInterstitialAd {
             return null
         }
         return ad
+    }
+
+    /** Preload mode is the Firebase INTERSTITIAL_PRE_LOAD_ENABLE flag: Next-Gen preloader. */
+    private val usePreloader: Boolean get() = FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+
+    private fun hasReadyAd(): Boolean = cachedAd() != null || (usePreloader && preloader.hasAd())
+
+    /**
+     * Consumes the ad to show: a cached instant-load ad first, then the preloader buffer
+     * (preferring [placement]'s ad unit). Returns the ad and the placement it was loaded for.
+     */
+    private fun takeReadyAd(placement: String): Pair<InterstitialAd, String>? {
+        cachedAd()?.let { ad ->
+            admobInterAd = null
+            adLoadedAt = 0L
+            return ad to adIdReference.ifEmpty { placement }
+        }
+        return if (usePreloader) preloader.take(placement) else null
     }
 
     private fun isLoadInFlight(): Boolean {
@@ -182,7 +236,7 @@ class AdmobInterstitialAd {
         removeCallBacks()
     }
 
-    fun hasAd(): Boolean = getReadyAd() != null
+    fun hasAd(): Boolean = hasReadyAd()
 
     fun pauseAd() {
         isPauseDone = true
@@ -214,7 +268,7 @@ class AdmobInterstitialAd {
         if (!isSplashWaiting) return
         activityRef = WeakReference(activity)
         when {
-            getReadyAd() != null -> handlerAd.postDelayed({
+            hasReadyAd() -> handlerAd.postDelayed({
                 showSplashInterstitial(activity, enable)
             }, LOADING_DIALOG_MILLIS)
 
@@ -245,7 +299,7 @@ class AdmobInterstitialAd {
         adIdReference = adId
         isSplashWaiting = true
 
-        if (getReadyAd() != null) {
+        if (hasReadyAd()) {
             interstitialControllerListener.onAdLoaded()
             showSplashInterstitial(context, true)
             return
@@ -285,7 +339,7 @@ class AdmobInterstitialAd {
             notifyAdClosedOnce()
             return
         }
-        if (getReadyAd() == null) {
+        if (!hasReadyAd()) {
             notifyAdClosedOnce()
             return
         }
@@ -317,11 +371,47 @@ class AdmobInterstitialAd {
                 return
             }
             if (onDemand) startOnDemandWait(context as? Activity, placement)
+            preloaderContext = context.applicationContext
+            if (usePreloader) {
+                // Keeps the preloader in sync with Firebase (starts it, or restarts it when the
+                // buffer size changed) even when an ad is already buffered.
+                preloader.ensureStarted(
+                    context, placement, FetchConfig.getInterstitialId(placement),
+                    FirebaseValue.INTERSTITIAL_PRELOAD_BUFFER_SIZE,
+                    onStartFailed = { loadInstant(placement, context) }
+                )
+            }
 
-            if (getReadyAd() != null) {
+            if (hasReadyAd()) {
                 if (onDemand) deliverOnDemand()
                 return
             }
+            // Preload mode: a waiting flow is served by the preloader's onPreloaded callback.
+            if (usePreloader) return
+            preloader.stopAll() // Firebase switched preload off: back to instant loading
+            loadInstant(placement, context)
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                context,
+                adType = "INTERSTITIAL",
+                stage = "LOAD",
+                placement = placement,
+                throwable = e,
+                message = "Interstitial request failed."
+            )
+            onSplashAdFailed()
+            if (isHandlerRunningInstant || onDemand) {
+                removeCallBacksInstant()
+                dismissLoading()
+                isShowInProgress = false
+                notifyAdClosedOnce()
+            }
+        }
+    }
+
+    /** Instant mode: one single load, shown when the user (or splash) is waiting for it. */
+    private fun loadInstant(placement: String, context: Context) {
+        try {
             if (isLoadInFlight()) return // its callback serves this flow too
 
             isLoading = true
@@ -374,7 +464,7 @@ class AdmobInterstitialAd {
                 message = "Interstitial load flow failed."
             )
             onSplashAdFailed()
-            if (isHandlerRunningInstant || onDemand) {
+            if (isHandlerRunningInstant) {
                 removeCallBacksInstant()
                 dismissLoading()
                 isShowInProgress = false
@@ -448,7 +538,7 @@ class AdmobInterstitialAd {
         if (due) {
             FirebaseValue.allAppInterstitialAdCount = if (splashCounter) 0 else 1
             when {
-                getReadyAd() != null -> showReadyAd(activity, placement)
+                hasReadyAd() -> showReadyAd(activity, placement)
                 waitForMissingAd -> requestAd(placement, activity, onDemand = true)
                 else -> {
                     notifyAdClosedOnce()
@@ -551,7 +641,7 @@ class AdmobInterstitialAd {
             return
         }
         when {
-            getReadyAd() != null -> showReadyAd(activity, adIdString)
+            hasReadyAd() -> showReadyAd(activity, adIdString)
             FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE -> {
                 notifyAdClosedOnce()
                 requestAd(adIdString, activity, onDemand = false)
@@ -568,7 +658,7 @@ class AdmobInterstitialAd {
         interstitialControllerListener: InterstitialControllerListener
     ) {
         if (!beginFlow(activity, interstitialControllerListener, "showInterstitialIfSplashFail")) return
-        if (!enableAds || !AdGate.canShowFullScreen(activity) || getReadyAd() == null) {
+        if (!enableAds || !AdGate.canShowFullScreen(activity) || !hasReadyAd()) {
             notifyAdClosedOnce()
             return
         }
@@ -607,18 +697,19 @@ class AdmobInterstitialAd {
      */
     private fun showFullScreen(activity: Activity, reloadPlacement: String) {
         dismissLoading()
-        val ad = getReadyAd()
         // Re-check everything after the loading delay: the user may have bought premium,
-        // left the app, or closed this screen in the meantime.
-        if (ad == null || !AdGate.canShowFullScreenNow(activity)) {
+        // left the app, or closed this screen in the meantime. Only then consume an ad.
+        if (!AdGate.canShowFullScreenNow(activity)) {
             isShowInProgress = false
             notifyAdClosedOnce()
             return
         }
-        val trackedPlacement = adIdReference.ifEmpty { reloadPlacement }
-        // Consume the ad before show(): a second show() can never reuse it.
-        admobInterAd = null
-        adLoadedAt = 0L
+        // Consumed before show(): a second show() can never reuse it.
+        val (ad, trackedPlacement) = takeReadyAd(reloadPlacement) ?: run {
+            isShowInProgress = false
+            notifyAdClosedOnce()
+            return
+        }
 
         if (Build.VERSION.SDK_INT >= 35) ad.setImmersiveMode(true)
         ad.adEventCallback = object : InterstitialAdEventCallback {

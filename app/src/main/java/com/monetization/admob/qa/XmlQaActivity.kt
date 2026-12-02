@@ -11,6 +11,9 @@ import com.monetization.ikadplugin.ads.interstitial_ads.InterstitialControllerLi
 import com.monetization.ikadplugin.ads.rewarded_interstitial.RewardedInterstitialControllerListener
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.pref.AdSharedPreference
+import com.monetization.ikadplugin.ads.FirebaseValue
+import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAdPreloader
+import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdPreloader
 
 /** Debug-only screen that drives every XML ad path; results go to [QaLog]. */
 class XmlQaActivity : AppCompatActivity() {
@@ -102,6 +105,34 @@ class XmlQaActivity : AppCompatActivity() {
             val pref = AdSharedPreference.getInstance(this)
             pref.appAdPurchased = !pref.appAdPurchased
             QaLog.log("appAdPurchased=${pref.appAdPurchased}")
+        }
+        // Simulate the Firebase preload values (interstitial + rewarded together).
+        button("10. Toggle preload mode (Firebase)") {
+            val on = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+            FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE = on
+            FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = on
+            QaLog.log("preload mode=${if (on) "NEXT-GEN PRELOADER" else "INSTANT"}")
+        }
+        button("11. Toggle buffer size 1/2 (Firebase)") {
+            val size = if (FirebaseValue.INTERSTITIAL_PRELOAD_BUFFER_SIZE == 1) 2 else 1
+            FirebaseValue.INTERSTITIAL_PRELOAD_BUFFER_SIZE = size
+            FirebaseValue.REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE = size
+            QaLog.log("buffer size=$size")
+        }
+        button("12. Preload status") {
+            val inter = runCatching {
+                InterstitialAdPreloader.getNumAdsAvailable(QaTestIds.INTERSTITIAL)
+            }.getOrDefault(-1)
+            val rewarded = runCatching {
+                RewardedInterstitialAdPreloader.getNumAdsAvailable(QaTestIds.REWARDED_INTERSTITIAL)
+            }.getOrDefault(-1)
+            val interCfg = runCatching {
+                InterstitialAdPreloader.getConfiguration(QaTestIds.INTERSTITIAL)?.bufferSize
+            }.getOrNull()
+            QaLog.log(
+                "mode=${if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) "preload" else "instant"} " +
+                    "inter buffered=$inter (preloader buffer=$interCfg) rewarded buffered=$rewarded"
+            )
         }
 
         frames.forEach { root.addView(it) }

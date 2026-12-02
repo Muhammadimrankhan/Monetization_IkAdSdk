@@ -12,6 +12,8 @@ import com.google.android.libraries.ads.mobile.sdk.common.FullScreenContentError
 import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAd
 import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.rewardedinterstitial.RewardedInterstitialAdPreloader
+import com.monetization.ikadplugin.ads.FullScreenPreloader
 import com.monetization.ikadplugin.ads.onMain
 import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.ads.AdGate
@@ -59,6 +61,45 @@ class AdmobRewardedInterstitialAd {
     }
 
     private val handlerAd: Handler = Handler(Looper.getMainLooper())
+
+    /** Application context for preloader analytics (no activity is needed or kept). */
+    private var preloaderContext: Context? = null
+
+    /** Next-Gen preloader, used while Firebase preload is on (buffer size from Firebase). */
+    private val preloader =
+        FullScreenPreloader("RewardedInterstitial", RewardedInterstitialAdPreloader, FetchConfig::getRewardedInterstitialId).also {
+            it.listener = object : FullScreenPreloader.Listener {
+                override fun onPreloaded(placement: String) {
+                    preloaderContext?.let { ctx ->
+                        AdClickDurationTracker.adRequestMatch(
+                            ctx, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = placement
+                        )
+                    }
+                    preloadListener?.onAdLoaded()
+                    preloadListener = null
+                    if (pendingShowPlacement != null && isHandlerRunningInstant) {
+                        flowListener?.onAdLoaded()
+                        deliverOnDemand()
+                    }
+                }
+
+                override fun onPreloadFailed(placement: String) {
+                    preloaderContext?.let { ctx ->
+                        AdClickDurationTracker.adRequestFail(
+                            ctx, adType = AdType.REWARDED_INTERSTITIAL, adIdReferenceName = placement
+                        )
+                    }
+                    if (hasReadyAd()) return // a refill failed, but an ad is still buffered
+                    preloadListener?.onAdFailed()
+                    preloadListener = null
+                    if (isHandlerRunningInstant) {
+                        removeCallBacksInstant()
+                        dismissLoading()
+                        notifyTerminal(failed = true)
+                    }
+                }
+            }
+        }
 
     private var rewardedAd: RewardedInterstitialAd? = null
     private var adLoadedAt = 0L
@@ -108,7 +149,8 @@ class AdmobRewardedInterstitialAd {
 
     private fun currentActivity(): Activity? = activityRef?.get()?.takeIf { AdGate.isAlive(it) }
 
-    private fun getReadyAd(): RewardedInterstitialAd? {
+    /** Ad from an instant (single) load, if still fresh. */
+    private fun cachedAd(): RewardedInterstitialAd? {
         val ad = rewardedAd ?: return null
         if (!AdGate.isFresh(adLoadedAt)) {
             rewardedAd = null
@@ -116,6 +158,21 @@ class AdmobRewardedInterstitialAd {
             return null
         }
         return ad
+    }
+
+    /** Preload mode is the Firebase REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE flag: Next-Gen preloader. */
+    private val usePreloader: Boolean get() = FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE
+
+    private fun hasReadyAd(): Boolean = cachedAd() != null || (usePreloader && preloader.hasAd())
+
+    /** Consumes the ad to show (cached instant-load ad first, then the preloader buffer). */
+    private fun takeReadyAd(placement: String): Pair<RewardedInterstitialAd, String>? {
+        cachedAd()?.let { ad ->
+            rewardedAd = null
+            adLoadedAt = 0L
+            return ad to adIdReference.ifEmpty { placement }
+        }
+        return if (usePreloader) preloader.take(placement) else null
     }
 
     private fun isLoadInFlight(): Boolean =
@@ -136,7 +193,7 @@ class AdmobRewardedInterstitialAd {
         adLoadingDialog = null
     }
 
-    fun hasAd(): Boolean = getReadyAd() != null
+    fun hasAd(): Boolean = hasReadyAd()
 
     @Deprecated("Has no effect; kept for source compatibility.")
     fun isExitAppCall() {
@@ -169,11 +226,47 @@ class AdmobRewardedInterstitialAd {
                 return
             }
             if (onDemand) startOnDemandWait(context as? Activity, placement)
+            preloaderContext = context.applicationContext
+            if (usePreloader) {
+                // Keeps the preloader in sync with Firebase (starts it, or restarts it when the
+                // buffer size changed) even when an ad is already buffered.
+                preloader.ensureStarted(
+                    context, placement, FetchConfig.getRewardedInterstitialId(placement),
+                    FirebaseValue.REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE,
+                    onStartFailed = { loadInstant(placement, context) }
+                )
+            }
 
-            if (getReadyAd() != null) {
+            if (hasReadyAd()) {
                 if (onDemand) deliverOnDemand()
                 return
             }
+            // Preload mode: a waiting flow is served by the preloader's onPreloaded callback.
+            if (usePreloader) return
+            preloader.stopAll() // Firebase switched preload off: back to instant loading
+            loadInstant(placement, context)
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                context,
+                adType = "REWARDED_INTERSTITIAL",
+                stage = "LOAD",
+                placement = placement,
+                throwable = e,
+                message = "Rewarded interstitial request failed."
+            )
+            preloadListener?.onAdFailed()
+            preloadListener = null
+            if (isHandlerRunningInstant || onDemand) {
+                removeCallBacksInstant()
+                dismissLoading()
+                notifyTerminal(failed = true)
+            }
+        }
+    }
+
+    /** Instant mode: one single load, shown when the user is waiting for it. */
+    private fun loadInstant(placement: String, context: Context) {
+        try {
             if (isLoadInFlight()) return
 
             isLoading = true
@@ -230,7 +323,7 @@ class AdmobRewardedInterstitialAd {
             )
             preloadListener?.onAdFailed()
             preloadListener = null
-            if (isHandlerRunningInstant || onDemand) {
+            if (isHandlerRunningInstant) {
                 removeCallBacksInstant()
                 dismissLoading()
                 notifyTerminal(failed = true)
@@ -272,7 +365,7 @@ class AdmobRewardedInterstitialAd {
         mContext: Activity,
         interstitialControllerListener: RewardedInterstitialControllerListener
     ) {
-        if (getReadyAd() != null) {
+        if (hasReadyAd()) {
             interstitialControllerListener.onAdLoaded()
             return
         }
@@ -352,7 +445,7 @@ class AdmobRewardedInterstitialAd {
 
     private fun showOrLoad(activity: Activity, placement: String) {
         when {
-            getReadyAd() != null -> showReadyAd(activity, placement)
+            hasReadyAd() -> showReadyAd(activity, placement)
             FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE -> {
                 // Preload mode: the user is told no ad is ready instead of waiting.
                 notifyTerminal(failed = true)
@@ -380,15 +473,16 @@ class AdmobRewardedInterstitialAd {
 
     private fun showFullScreen(activity: Activity, reloadPlacement: String) {
         dismissLoading()
-        val ad = getReadyAd()
-        if (ad == null || !AdGate.canShowFullScreenNow(activity)) {
+        if (!AdGate.canShowFullScreenNow(activity)) {
             isShowInProgress = false
             notifyTerminal(failed = false)
             return
         }
-        val trackedPlacement = adIdReference.ifEmpty { reloadPlacement }
-        rewardedAd = null
-        adLoadedAt = 0L
+        val (ad, trackedPlacement) = takeReadyAd(reloadPlacement) ?: run {
+            isShowInProgress = false
+            notifyTerminal(failed = false)
+            return
+        }
         isRewardComplete = false
 
         if (Build.VERSION.SDK_INT >= 35) ad.setImmersiveMode(true)

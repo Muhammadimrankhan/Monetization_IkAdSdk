@@ -402,13 +402,16 @@ FetchConfig.assignRemoteConfigValues(adsConfig)
 | `allAdsOffEnable` | `Boolean` | `false` | **Kill switch** — when `true` every ad request in the SDK is skipped. |
 | `splashInterstitialCallEnable` | `Boolean` | `false` | Splash interstitial timing flag (`FirebaseValue.SPLASH_INTERSTITIAL_CALL_ENABLE`). |
 | `progressLoadingOpenAppEnable` | `Boolean` | `true` | Show the loading dialog before an app open ad. |
-| `interstitialPreloadEnable` | `Boolean` | `false` | Preload interstitials in the background instead of loading on demand. |
+| `interstitialPreloadEnable` | `Boolean` | `false` | `true`: the GMA Next-Gen **preloader** keeps `interstitialPreloadBufferSize` ads ready per ad unit and refills itself after every show. `false`: instant mode, one load when an ad is needed (with the loading dialog). Switching it off at runtime destroys the preloaders. |
 | `interstitialPreloadProgressEnable` | `Boolean` | `false` | Show the ~1s loading dialog even when a preloaded interstitial is ready. |
-| `rewardedInterstitialPreloadEnable` | `Boolean` | `false` | Same as above, for rewarded interstitials. |
+| `rewardedInterstitialPreloadEnable` | `Boolean` | `false` | Same as `interstitialPreloadEnable`, for rewarded interstitials (buffer `rewardedInterstitialPreloadBufferSize`). |
 | `rewardedInterstitialPreloadProgressEnable` | `Boolean` | `false` | Same as above, for rewarded interstitials. |
 | `everyNativeCtaColorChangeEnable` | `Boolean` | `false` | Rotate CTA gradients from `everyNativeCtaColor` per placement position. |
 | `everyNativeCtaColor` | `List<GradientColors>` | `emptyList()` | Gradient pool. `GradientColors(start: Int, end: Int)` takes ARGB ints. |
 | `darkTheme` | `Boolean` | `false` | Use `colorNativeBgDarkTheme` for native backgrounds. |
+| `openAdBeforeActivityShowEnable` | `Boolean` | `false` | See the app open section. |
+| `interstitialPreloadBufferSize` | `Int` | `1` | Ads kept ready by the interstitial preloader (preload mode only). Clamped to 1..5. A new value restarts the preloader on the next request. |
+| `rewardedInterstitialPreloadBufferSize` | `Int` | `1` | Same, for rewarded interstitials. |
 
 > All of these land on the mutable singleton `FirebaseValue`. You can also flip a single value at
 > runtime (e.g. `FirebaseValue.ALL_ADS_OFF_ENABLE = true`) without rebuilding the whole config.

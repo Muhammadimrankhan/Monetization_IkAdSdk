@@ -21,6 +21,11 @@ internal object NextGen {
         if (isMainThread) block() else mainHandler.post(block)
     }
 
+    /** Always posts, even from the main thread (for callbacks that must not re-enter the SDK). */
+    fun post(block: () -> Unit) {
+        mainHandler.post(block)
+    }
+
     fun postDelayed(delayMs: Long, block: Runnable) {
         mainHandler.postDelayed(block, delayMs)
     }

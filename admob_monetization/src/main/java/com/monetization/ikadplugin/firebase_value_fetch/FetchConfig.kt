@@ -11,6 +11,9 @@ import com.monetization.ikadplugin.subscription.SubscriptionConstant.YEARLY_SUBS
 import com.monetization.ikadplugin.subscription.SubscriptionConstant.isDebug
 
 object FetchConfig {
+    /** Upper bound for remote buffer sizes: every buffered ad is a live request and memory. */
+    private const val MAX_PRELOAD_BUFFER = 5
+
     fun assignRemoteConfigValues(adsConfig: AdsConfig) {
         FirebaseValue.everyNativeCtaColorList.clear()
         FirebaseValue.allAppInterstitialAdCountChange = adsConfig.allAppInterstitialAdCountChange
@@ -39,6 +42,10 @@ object FetchConfig {
             adsConfig.rewardedInterstitialPreloadEnable
         FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE =
             adsConfig.rewardedInterstitialPreloadProgressEnable
+        FirebaseValue.INTERSTITIAL_PRELOAD_BUFFER_SIZE =
+            adsConfig.interstitialPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
+        FirebaseValue.REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE =
+            adsConfig.rewardedInterstitialPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
         FirebaseValue.everyNativeCtaColorChangeEnable = adsConfig.everyNativeCtaColorChangeEnable
         FirebaseValue.everyNativeCtaColorList.addAll(adsConfig.everyNativeCtaColor)
         FirebaseValue.darkTheme = adsConfig.darkTheme

@@ -8,6 +8,10 @@ object FirebaseValue {
     var REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
     var INTERSTITIAL_PRE_LOAD_ENABLE = true
     var INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
+
+    /** Next-Gen preloader buffer sizes (used only while the matching PRE_LOAD flag is on). */
+    var INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
+    var REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
     var everyNativeCtaColorChangeEnable = false
     var everyNativeCtaColorList = mutableListOf<GradientColors>()
     var ALL_ADS_OFF_ENABLE = false
