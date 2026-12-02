@@ -366,9 +366,9 @@ val adsConfig = AdsConfig(
     allAdsOffEnable = false,
     splashInterstitialCallEnable = false,
     progressLoadingOpenAppEnable = true,
-    interstitialPreloadEnable = true,
+    interstitialPreloadEnable = false,
     interstitialPreloadProgressEnable = true,
-    rewardedInterstitialPreloadEnable = true,
+    rewardedInterstitialPreloadEnable = false,
     rewardedInterstitialPreloadProgressEnable = true,
     everyNativeCtaColorChangeEnable = true,
     everyNativeCtaColor = listOf(
@@ -376,7 +376,10 @@ val adsConfig = AdsConfig(
         GradientColors("#FF7F00FF".toColorInt(), "#FFE100FF".toColorInt()),
         GradientColors("#FFFF512F".toColorInt(), "#FFDD2476".toColorInt())
     ),
-    darkTheme = false
+    darkTheme = false,
+    // Preload is off by default (instant loading); turn it on per format from Firebase.
+    nativePreloadEnable = false,
+    bannerPreloadEnable = false
 )
 
 FetchConfig.assignRemoteConfigValues(adsConfig)

@@ -4,9 +4,9 @@ import com.monetization.ikadplugin.firebase_value_fetch.GradientColors
 
 object FirebaseValue {
 
-    var REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = true
+    var REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = false
     var REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
-    var INTERSTITIAL_PRE_LOAD_ENABLE = true
+    var INTERSTITIAL_PRE_LOAD_ENABLE = false
     var INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
 
     /** Next-Gen preloader buffer sizes (used only while the matching PRE_LOAD flag is on). */
