@@ -9,7 +9,10 @@ plugins {
 
 android {
     namespace = "com.monetization.ikadplugin"
-    compileSdk = 37
+    // Compose 1.13 needs API 37.1+ (minor SDK level); targetSdk stays 37.
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         minSdk = 24
@@ -69,8 +72,8 @@ dependencies {
     // GMA Next-Gen SDK (replaces play-services-ads).
     api("com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.7.0")
     implementation("androidx.lifecycle:lifecycle-process:2.11.1")
-    implementation("androidx.compose.runtime:runtime:1.12.1")
-    implementation("androidx.compose.ui:ui:1.12.1")
+    implementation("androidx.compose.runtime:runtime:1.13.0")
+    implementation("androidx.compose.ui:ui:1.13.0")
     // Compose ad slots: viewModel() helpers and LocalLifecycleOwner (exposed to consumers).
     api("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
@@ -84,7 +87,7 @@ dependencies {
     implementation("com.iabgpp:iabgpp-encoder:4.0.0")
 
     // Import the BoM for the Firebase platform
-    implementation(platform("com.google.firebase:firebase-bom:34.19.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
 
     // Add the dependency for the Analytics library
     // When using the BoM, you don't specify versions in Firebase library dependencies

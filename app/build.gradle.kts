@@ -7,7 +7,10 @@ plugins {
 
 android {
     namespace = "com.monetization.admob"
-    compileSdk = 37
+    // Compose 1.13 needs API 37.1+ (minor SDK level); targetSdk stays 37.
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "com.monetization.admob"
