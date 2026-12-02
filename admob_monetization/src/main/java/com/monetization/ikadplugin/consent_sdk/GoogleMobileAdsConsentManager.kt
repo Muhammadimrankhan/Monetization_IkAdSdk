@@ -89,7 +89,11 @@ class GoogleMobileAdsConsentManager private constructor(context: Context) {
         activity: Activity,
         onConsentFormDismissedListener: OnConsentFormDismissedListener
     ) {
-        UserMessagingPlatform.showPrivacyOptionsForm(activity, onConsentFormDismissedListener)
+        UserMessagingPlatform.showPrivacyOptionsForm(activity) { formError ->
+            // The user may have changed their choices: refresh the mediation signals.
+            MediationPrivacy.apply(activity)
+            onConsentFormDismissedListener.onConsentFormDismissed(formError)
+        }
     }
 
 

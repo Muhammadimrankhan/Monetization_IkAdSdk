@@ -4,13 +4,16 @@ import android.content.Context
 import android.view.View
 import android.widget.LinearLayout
 import androidx.lifecycle.LifecycleOwner
-import com.google.android.gms.ads.AdListener
-import com.google.android.gms.ads.AdLoader
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.LoadAdError
-import com.google.android.gms.ads.VideoOptions
-import com.google.android.gms.ads.nativead.NativeAd
-import com.google.android.gms.ads.nativead.NativeAdOptions
+import com.google.android.libraries.ads.mobile.sdk.common.AdValue
+import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
+import com.google.android.libraries.ads.mobile.sdk.common.VideoOptions
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAd
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdLoader
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdLoaderCallback
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdRequest
+import com.monetization.ikadplugin.ads.onMain
+import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.R
 import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.FirebaseValue
@@ -135,6 +138,7 @@ class AdmobNativeAd {
 
     // region loading
 
+    /** Loads one native ad. [onLoaded] / [onFailed] run on the main thread. */
     private fun load(
         placement: String,
         context: Context,
@@ -145,39 +149,43 @@ class AdmobNativeAd {
             context, adType = AdType.NATIVE, adIdReferenceName = placement
         )
         val adId = FetchConfig.getNativeId(placement)
-        AdLoader.Builder(context, adId)
-            .forNativeAd { newNativeAd: NativeAd ->
-                newNativeAd.setOnPaidEventListener(
-                    AdRevenueTracker.paidEventListener(
-                        context, AdType.NATIVE, placement, adId
-                    ) { newNativeAd.responseInfo }
-                )
-                AdClickDurationTracker.adRequestMatch(
-                    context, adType = AdType.NATIVE, adIdReferenceName = placement
-                )
-                onLoaded(newNativeAd)
-            }
-            .withNativeAdOptions(
-                NativeAdOptions.Builder().setVideoOptions(
-                    VideoOptions.Builder().setStartMuted(true).build()
-                ).build()
+        val onLoadFailed = {
+            AdClickDurationTracker.adRequestFail(
+                context, adType = AdType.NATIVE, adIdReferenceName = placement
             )
-            .withAdListener(object : AdListener() {
-                override fun onAdClicked() {
-                    AdClickDurationTracker.startTracking(
-                        context, adType = AdType.NATIVE, adIdReferenceName = placement
-                    )
+            onFailed()
+        }
+        IkAdSdk.whenSdkReady(context, onUnavailable = onLoadFailed) {
+            // Built only once the SDK is initialized (requests built earlier can throw).
+            val request = NativeAdRequest.Builder(adId, listOf(NativeAd.NativeAdType.NATIVE))
+                .setVideoOptions(VideoOptions.Builder().setStartMuted(true).build())
+                .build()
+            NativeAdLoader.load(request, object : NativeAdLoaderCallback {
+                override fun onNativeAdLoaded(nativeAd: NativeAd) {
+                    nativeAd.adEventCallback = object : NativeAdEventCallback {
+                        override fun onAdPaid(value: AdValue) {
+                            AdRevenueTracker.onPaid(
+                                context, AdType.NATIVE, placement, adId, value, nativeAd.getResponseInfo()
+                            )
+                        }
+
+                        override fun onAdClicked() = onMain {
+                            AdClickDurationTracker.startTracking(
+                                context, adType = AdType.NATIVE, adIdReferenceName = placement
+                            )
+                        }
+                    }
+                    onMain {
+                        AdClickDurationTracker.adRequestMatch(
+                            context, adType = AdType.NATIVE, adIdReferenceName = placement
+                        )
+                        onLoaded(nativeAd)
+                    }
                 }
 
-                override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                    AdClickDurationTracker.adRequestFail(
-                        context, adType = AdType.NATIVE, adIdReferenceName = placement
-                    )
-                    onFailed()
-                }
+                override fun onAdFailedToLoad(adError: LoadAdError) = onMain(onLoadFailed)
             })
-            .build()
-            .loadAd(AdRequest.Builder().build())
+        }
     }
 
     fun preLoadNativeAd(adIdNativeReference: String, context: Context, enable: Boolean) {

@@ -119,8 +119,10 @@ These arrive transitively — you do **not** need to add them again:
 
 | Dependency | Version |
 | --- | --- |
-| `com.google.android.gms:play-services-ads` | 25.4.0 |
+| `com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk` (GMA **Next-Gen** SDK, exposed as `api`) | 1.7.0 |
 | `com.google.android.ump:user-messaging-platform` | 4.0.0 |
+| `com.iabgpp:iabgpp-encoder` (reads US-state opt-outs from the GPP string) | 4.0.0 |
+| Mediation adapters (bidding): Meta `facebook`, `mintegral`, Liftoff `vungle`, `pangle`, `inmobi`, `bigo` | 6.22.1.0 / 17.2.21.0 / 7.8.0.0 / 8.4.0.5.0 / 11.5.1.0 / 6.2.0.1 |
 | `com.android.billingclient:billing-ktx` | 9.1.0 |
 | `com.google.firebase:firebase-analytics` (via BoM) | 34.17.0 |
 | `androidx.lifecycle:lifecycle-process` | 2.11.0 |
@@ -137,9 +139,10 @@ The library manifest declares these permissions for you:
 <uses-permission android:name="android.permission.WAKE_LOCK" />
 ```
 
-It also injects the AdMob `APPLICATION_ID` meta-data and re-themes
-`com.google.android.gms.ads.AdActivity` with a black `AdTheme` (no enter/exit animation) so
-full-screen ads do not flash white.
+It also injects the AdMob `APPLICATION_ID` meta-data and re-themes the Next-Gen
+`com.google.android.libraries.ads.mobile.sdk.common.AdActivity` with a black `AdTheme` (no
+enter/exit animation) so full-screen ads do not flash white. The Next-Gen SDK takes the app ID in
+code: the SDK reads it from that meta-data, so nothing changes for you.
 
 ---
 
@@ -169,6 +172,9 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         maven("https://jitpack.io")
+        // Required by the Mintegral and Pangle mediation SDKs.
+        maven("https://dl-maven-android.mintegral.com/repository/mbridge_android_sdk_oversea")
+        maven("https://artifact.bytedance.com/repository/pangle/")
     }
 }
 ```
@@ -177,11 +183,25 @@ App module `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.Muhammadimrankhan:Monetization_IkAdSdk:0.1.25")
+    implementation("com.github.Muhammadimrankhan:Monetization_IkAdSdk:0.2.0_nextgen")
+}
+
+// GMA Next-Gen SDK: the legacy SDK must never be on the classpath (duplicate classes).
+// The SDK excludes it from its own adapters, but another library of yours may still pull it in.
+configurations.configureEach {
+    exclude(group = "com.google.android.gms", module = "play-services-ads")
+    exclude(group = "com.google.android.gms", module = "play-services-ads-lite")
 }
 ```
 
 Always use the tag you actually published on GitHub/JitPack.
+
+> **Upgrading from 0.1.x (legacy `play-services-ads`):** no ad API changed name or parameters.
+> Remove any direct `play-services-ads` dependency, add the exclusion and the two Maven
+> repositories above. If your code imports `com.google.android.gms.ads.*` classes itself, move
+> them to `com.google.android.libraries.ads.mobile.sdk.*`. `NativeViewPopulate.getAdSize()` now
+> returns the Next-Gen `AdSize` (large anchored adaptive). Initialize nothing yourself: the SDK
+> initializes the Next-Gen SDK after consent and queues ad loads until it is ready.
 
 ### Option B — local module
 
@@ -538,6 +558,22 @@ if (consent.isPrivacyOptionsRequired) {
         }
     }
 }
+```
+
+### Mediation privacy (GDPR and US states)
+
+- **GDPR / EEA:** every bundled network reads the UMP (IAB TCF) consent itself. In the AdMob UI,
+  add each network to **Privacy & messaging → GDPR → ad partners**: Meta, Mobvista/Mintegral,
+  Liftoff, Pangle DSP, InMobi, Empathy Technology (BIGO Ads).
+- **US states (CCPA etc.):** Mintegral, Liftoff, Pangle and BIGO need the user's choice in code.
+  The SDK passes it for you before initialization, once the SDK is ready, and after the privacy
+  options form closes. By default it decodes the GPP string UMP writes for US state messages (an
+  opt-out of sale, sharing or targeted advertising, or GPC, counts as opted out). Also add the
+  networks to the AdMob **US state regulations** partners list.
+- If your app collects the choice itself, pass it (null = go back to the GPP string):
+
+```kotlin
+IkAdSdk.setUsPrivacyOptOut(context, optedOut = true)
 ```
 
 ---

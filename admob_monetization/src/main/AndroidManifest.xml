@@ -9,14 +9,12 @@
 
 
     <application>
+        <!-- Next-Gen SDK takes the app ID in code (IkAdSdk reads it from here); UMP still needs it. -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
             android:value="${ADMOB_APP_ID}" />
-        <meta-data
-            android:name="com.google.android.gms.ads.flag.NATIVE_AD_DEBUGGER_ENABLED"
-            android:value="false" />
         <activity
-            android:name="com.google.android.gms.ads.AdActivity"
+            android:name="com.google.android.libraries.ads.mobile.sdk.common.AdActivity"
             android:theme="@style/AdTheme"
             tools:replace="android:theme" />
     </application>

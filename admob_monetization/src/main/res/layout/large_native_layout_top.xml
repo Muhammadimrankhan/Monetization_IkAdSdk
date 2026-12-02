@@ -7,7 +7,7 @@
     android:background="@drawable/btn_cta_bg"
     android:orientation="vertical">
 
-    <com.google.android.gms.ads.nativead.NativeAdView
+    <com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView
         android:id="@+id/ad_view"
         android:layout_width="match_parent"
         android:layout_height="@dimen/_240sdp">
@@ -18,7 +18,7 @@
             android:orientation="vertical"
             android:padding="5dp">
 
-            <com.google.android.gms.ads.nativead.MediaView
+            <com.google.android.libraries.ads.mobile.sdk.nativead.MediaView
                 android:id="@+id/ad_media"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
@@ -114,5 +114,5 @@
 
 
         </RelativeLayout>
-    </com.google.android.gms.ads.nativead.NativeAdView>
+    </com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView>
 </LinearLayout>

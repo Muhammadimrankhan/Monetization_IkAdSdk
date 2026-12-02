@@ -5,12 +5,15 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import com.google.android.gms.ads.AdError
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.FullScreenContentCallback
-import com.google.android.gms.ads.LoadAdError
-import com.google.android.gms.ads.interstitial.InterstitialAd
-import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.android.libraries.ads.mobile.sdk.common.AdLoadCallback
+import com.google.android.libraries.ads.mobile.sdk.common.AdRequest
+import com.google.android.libraries.ads.mobile.sdk.common.AdValue
+import com.google.android.libraries.ads.mobile.sdk.common.FullScreenContentError
+import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
+import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAd
+import com.google.android.libraries.ads.mobile.sdk.interstitial.InterstitialAdEventCallback
+import com.monetization.ikadplugin.ads.onMain
+import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.AdKeys
 import com.monetization.ikadplugin.ads.AdLoadingDialog
@@ -326,38 +329,40 @@ class AdmobInterstitialAd {
             AdClickDurationTracker.adRequestCalling(
                 context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
             )
-            InterstitialAd.load(
-                context,
-                FetchConfig.getInterstitialId(placement),
-                AdRequest.Builder().build(),
-                object : InterstitialAdLoadCallback() {
-                    override fun onAdLoaded(p0: InterstitialAd) {
-                        isLoading = false
-                        admobInterAd = p0
-                        adLoadedAt = AdGate.now()
-                        adIdReference = placement
-                        AdClickDurationTracker.adRequestMatch(
-                            context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
-                        )
-                        onSplashAdAvailable()
-                        if (pendingShowPlacement != null && isHandlerRunningInstant) {
-                            deliverOnDemand()
+            val adUnitId = FetchConfig.getInterstitialId(placement)
+            val onLoadFailed = {
+                isLoading = false
+                AdClickDurationTracker.adRequestFail(
+                    context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                )
+                onSplashAdFailed()
+                if (isHandlerRunningInstant) {
+                    removeCallBacksInstant()
+                    dismissLoading()
+                    notifyAdClosedOnce()
+                }
+            }
+            IkAdSdk.whenSdkReady(context, onUnavailable = onLoadFailed) {
+                InterstitialAd.load(
+                    AdRequest.Builder(adUnitId).build(),
+                    object : AdLoadCallback<InterstitialAd> {
+                        override fun onAdLoaded(ad: InterstitialAd) = onMain {
+                            isLoading = false
+                            admobInterAd = ad
+                            adLoadedAt = AdGate.now()
+                            adIdReference = placement
+                            AdClickDurationTracker.adRequestMatch(
+                                context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
+                            )
+                            onSplashAdAvailable()
+                            if (pendingShowPlacement != null && isHandlerRunningInstant) {
+                                deliverOnDemand()
+                            }
                         }
-                    }
 
-                    override fun onAdFailedToLoad(p0: LoadAdError) {
-                        isLoading = false
-                        AdClickDurationTracker.adRequestFail(
-                            context, adType = AdType.INTERSTITIAL, adIdReferenceName = placement
-                        )
-                        onSplashAdFailed()
-                        if (isHandlerRunningInstant) {
-                            removeCallBacksInstant()
-                            dismissLoading()
-                            notifyAdClosedOnce()
-                        }
-                    }
-                })
+                        override fun onAdFailedToLoad(adError: LoadAdError) = onMain(onLoadFailed)
+                    })
+            }
         } catch (e: Exception) {
             isLoading = false
             AdClickDurationTracker.error(
@@ -616,23 +621,30 @@ class AdmobInterstitialAd {
         adLoadedAt = 0L
 
         if (Build.VERSION.SDK_INT >= 35) ad.setImmersiveMode(true)
-        ad.onPaidEventListener = AdRevenueTracker.paidEventListener(
-            activity, AdType.INTERSTITIAL, trackedPlacement, ad.adUnitId
-        ) { ad.responseInfo }
-        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdClicked() {
+        ad.adEventCallback = object : InterstitialAdEventCallback {
+            // One impression = one paid event: the SDK has been seen reporting it twice.
+            private val paidReported = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            override fun onAdPaid(value: AdValue) {
+                if (!paidReported.compareAndSet(false, true)) return
+                AdRevenueTracker.onPaid(
+                    activity, AdType.INTERSTITIAL, trackedPlacement, ad.adUnitId, value, ad.getResponseInfo()
+                )
+            }
+
+            override fun onAdClicked() = onMain {
                 AdClickDurationTracker.startTracking(
                     activity, adType = AdType.INTERSTITIAL, adIdReferenceName = trackedPlacement
                 )
             }
 
-            override fun onAdShowedFullScreenContent() {
+            override fun onAdShowedFullScreenContent() = onMain {
                 FirebaseValue.IS_INTER_SHOWING = true
                 dismissLoading()
                 mInterstitialControllerListener?.onSplashAdViewGone()
             }
 
-            override fun onAdDismissedFullScreenContent() {
+            override fun onAdDismissedFullScreenContent() = onMain {
                 finishShow()
                 if (AdKeys.iapScreenShow) {
                     AdKeys.iapScreenShow = false
@@ -643,9 +655,11 @@ class AdmobInterstitialAd {
                 }
             }
 
-            override fun onAdFailedToShowFullScreenContent(p0: AdError) {
+            override fun onAdFailedToShowFullScreenContent(
+                fullScreenContentError: FullScreenContentError
+            ) = onMain {
                 AdClickDurationTracker.adShowFail(
-                    activity, AdType.INTERSTITIAL, trackedPlacement, p0.message
+                    activity, AdType.INTERSTITIAL, trackedPlacement, fullScreenContentError.message
                 )
                 finishShow()
                 if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {

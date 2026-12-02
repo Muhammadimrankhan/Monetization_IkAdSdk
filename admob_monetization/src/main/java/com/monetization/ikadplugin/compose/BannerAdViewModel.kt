@@ -1,7 +1,7 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
-import com.google.android.gms.ads.AdView
+import com.google.android.libraries.ads.mobile.sdk.banner.AdView
 import com.monetization.ikadplugin.ads.banner.AdmobBannerAd
 import com.monetization.ikadplugin.ads.collapse.AdmobCollapsibleBannerAd
 

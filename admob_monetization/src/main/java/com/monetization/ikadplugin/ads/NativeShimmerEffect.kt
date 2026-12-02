@@ -9,7 +9,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.widget.AppCompatButton
 import androidx.core.content.ContextCompat
-import com.google.android.gms.ads.nativead.MediaView
+import com.google.android.libraries.ads.mobile.sdk.nativead.MediaView
 import com.google.android.material.imageview.ShapeableImageView
 import com.monetization.ikadplugin.R
 import com.monetization.ikadplugin.ads.NativeAdLayouts.getNativeAdLayout
@@ -45,11 +45,20 @@ object NativeShimmerEffect {
      * Banner-shaped placeholder (50dp, or 250dp for a rectangle banner) so the screen does not
      * jump when the real banner replaces a native-sized shimmer.
      */
+    private fun adaptiveBannerHeightDp(context: Context): Int = try {
+        (context as? android.app.Activity ?: context.let { NativeViewPopulate.run { it.findActivity() } })
+            ?.let { NativeViewPopulate.getAdSize(it).height }
+            ?.takeIf { it > 0 } ?: 50
+    } catch (e: Exception) {
+        50
+    }
+
     fun addBannerShimmerLayout(adFrame: LinearLayout, context: Context, isRectangleBanner: Boolean) {
         val shimmerContainer = LayoutInflater.from(context)
             .inflate(R.layout.shimmer_layout, null) as ShimmerFrameLayout
         shimmerContainer.setTag(R.id.ik_ad_placeholder, true)
-        val heightDp = if (isRectangleBanner) 250 else 50
+        // Match the adaptive banner that will replace it, so the layout does not jump.
+        val heightDp = if (isRectangleBanner) 250 else adaptiveBannerHeightDp(context)
         val block = View(context).apply {
             setBackgroundColor(ContextCompat.getColor(context, R.color.shimmer))
             layoutParams = ViewGroup.LayoutParams(

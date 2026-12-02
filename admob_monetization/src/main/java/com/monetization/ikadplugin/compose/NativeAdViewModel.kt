@@ -1,7 +1,7 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
-import com.google.android.gms.ads.nativead.NativeAdView
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView
 import com.monetization.ikadplugin.ads.native_ads.AdmobNativeAd
 
 /**

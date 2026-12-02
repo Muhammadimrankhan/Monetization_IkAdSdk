@@ -46,7 +46,7 @@ android {
     }
 }
 group = "com.github.Muhammadimrankhan"
-version = "0.1.33_meta"
+version = "0.2.0_nextgen"
 
 
 afterEvaluate {
@@ -56,7 +56,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.Muhammadimrankhan"
                 artifactId = "Monetization_IkAdSdk"
-                version = "0.1.33_meta"
+                version = "0.2.0_nextgen"
             }
         }
     }
@@ -66,7 +66,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("com.google.android.material:material:1.14.0")
-    implementation("com.google.android.gms:play-services-ads:25.5.0")
+    // GMA Next-Gen SDK (replaces play-services-ads).
+    api("com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.7.0")
     implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     implementation("androidx.compose.runtime:runtime:1.12.1")
     implementation("androidx.compose.ui:ui:1.12.1")
@@ -79,6 +80,8 @@ dependencies {
     implementation("com.intuit.ssp:ssp-android:1.1.1")
 //    implementation(libs.koin)
     implementation("com.google.android.ump:user-messaging-platform:4.0.0")
+    // IAB Tech Lab GPP decoder: reads US state opt-outs written by UMP for mediation partners.
+    implementation("com.iabgpp:iabgpp-encoder:4.0.0")
 
     // Import the BoM for the Firebase platform
     implementation(platform("com.google.firebase:firebase-bom:34.19.0"))
@@ -86,6 +89,31 @@ dependencies {
     // Add the dependency for the Analytics library
     // When using the BoM, you don't specify versions in Firebase library dependencies
     implementation("com.google.firebase:firebase-analytics")
-    implementation("com.google.ads.mediation:facebook:6.22.0.1")
+    // Meta mediation. Adapters still pull the legacy SDK, so it is excluded here; the exclusion
+    // is written into the published POM so consuming apps inherit it.
+    implementation("com.google.ads.mediation:facebook:6.22.1.0") {
+        exclude(group = "com.google.android.gms", module = "play-services-ads")
+        exclude(group = "com.google.android.gms", module = "play-services-ads-lite")
+    }
+    // Further bidding networks (Next-Gen adapters). Mintegral and Pangle need the extra Maven
+    // repositories declared in settings.gradle.kts, in the consuming app too.
+    listOf(
+        "com.google.ads.mediation:mintegral:17.2.21.0",
+        "com.google.ads.mediation:vungle:7.8.0.0", // Liftoff Monetize
+        "com.google.ads.mediation:pangle:8.4.0.5.0",
+        "com.google.ads.mediation:inmobi:11.5.1.0",
+        "com.google.ads.mediation:bigo:6.2.0.1"
+    ).forEach { adapter ->
+        implementation(adapter) {
+            exclude(group = "com.google.android.gms", module = "play-services-ads")
+            exclude(group = "com.google.android.gms", module = "play-services-ads-lite")
+        }
+    }
 
+}
+
+// The legacy GMA SDK must never be on the classpath next to the Next-Gen SDK (duplicate classes).
+configurations.configureEach {
+    exclude(group = "com.google.android.gms", module = "play-services-ads")
+    exclude(group = "com.google.android.gms", module = "play-services-ads-lite")
 }

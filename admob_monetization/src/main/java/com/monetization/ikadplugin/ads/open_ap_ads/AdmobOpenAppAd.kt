@@ -11,11 +11,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
-import com.google.android.gms.ads.AdError
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.FullScreenContentCallback
-import com.google.android.gms.ads.LoadAdError
-import com.google.android.gms.ads.appopen.AppOpenAd
+import com.google.android.libraries.ads.mobile.sdk.common.AdLoadCallback
+import com.google.android.libraries.ads.mobile.sdk.common.AdRequest
+import com.google.android.libraries.ads.mobile.sdk.common.AdValue
+import com.google.android.libraries.ads.mobile.sdk.common.FullScreenContentError
+import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
+import com.google.android.libraries.ads.mobile.sdk.appopen.AppOpenAd
+import com.google.android.libraries.ads.mobile.sdk.appopen.AppOpenAdEventCallback
+import com.monetization.ikadplugin.ads.onMain
+import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.ads.AdKeys
 import com.monetization.ikadplugin.ads.AdLoadingDialog
 import com.monetization.ikadplugin.ads.FirebaseValue
@@ -192,27 +196,28 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
             ctx, adType = AdType.APP_OPEN, adIdReferenceName = adRef
         )
         val adId = FetchConfig.getOpenAppAdId(adRef)
-        AppOpenAd.load(
-            ctx, adId, AdRequest.Builder().build(), object : AppOpenAd.AppOpenAdLoadCallback() {
-                override fun onAdLoaded(appOpenAd: AppOpenAd) {
-                    super.onAdLoaded(appOpenAd)
-                    canRequestAd = true
-                    mAppOpenAd = appOpenAd
-                    loadTime = Date().time
-                    AdClickDurationTracker.adRequestMatch(
-                        ctx, adType = AdType.APP_OPEN, adIdReferenceName = adRef
-                    )
-                }
+        val onLoadFailed = {
+            AdClickDurationTracker.adRequestFail(
+                ctx, adType = AdType.APP_OPEN, adIdReferenceName = adRef
+            )
+            canRequestAd = true
+            mAppOpenAd = null
+        }
+        IkAdSdk.whenSdkReady(ctx, onUnavailable = onLoadFailed) {
+            AppOpenAd.load(
+                AdRequest.Builder(adId).build(), object : AdLoadCallback<AppOpenAd> {
+                    override fun onAdLoaded(appOpenAd: AppOpenAd) = onMain {
+                        canRequestAd = true
+                        mAppOpenAd = appOpenAd
+                        loadTime = Date().time
+                        AdClickDurationTracker.adRequestMatch(
+                            ctx, adType = AdType.APP_OPEN, adIdReferenceName = adRef
+                        )
+                    }
 
-                override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                    super.onAdFailedToLoad(loadAdError)
-                    AdClickDurationTracker.adRequestFail(
-                        ctx, adType = AdType.APP_OPEN, adIdReferenceName = adRef
-                    )
-                    canRequestAd = true
-                    mAppOpenAd = null
-                }
-            })
+                    override fun onAdFailedToLoad(loadAdError: LoadAdError) = onMain(onLoadFailed)
+                })
+        }
     }
 
     private fun hideShowProgress(activity: Activity) {
@@ -339,20 +344,24 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
         if (Build.VERSION.SDK_INT >= 35) {
             appOpenAd.setImmersiveMode(true)
         }
-        appOpenAd.onPaidEventListener = AdRevenueTracker.paidEventListener(
-            mContext, AdType.APP_OPEN, adRef, appOpenAd.adUnitId
-        ) { appOpenAd.responseInfo }
-        appOpenAd.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdClicked() {
-                super.onAdClicked()
+        appOpenAd.adEventCallback = object : AppOpenAdEventCallback {
+            // One impression = one paid event: the SDK has been seen reporting it twice.
+            private val paidReported = java.util.concurrent.atomic.AtomicBoolean(false)
 
+            override fun onAdPaid(value: AdValue) {
+                if (!paidReported.compareAndSet(false, true)) return
+                AdRevenueTracker.onPaid(
+                    mContext, AdType.APP_OPEN, adRef, appOpenAd.adUnitId, value, appOpenAd.getResponseInfo()
+                )
+            }
+
+            override fun onAdClicked() = onMain {
                 AdClickDurationTracker.startTracking(
                     mContext, adType = AdType.APP_OPEN, adIdReferenceName = adRef
                 )
             }
 
-            override fun onAdDismissedFullScreenContent() {
-                super.onAdDismissedFullScreenContent()
+            override fun onAdDismissedFullScreenContent() = onMain {
                 mAppOpenAd = null
                 AdKeys.isShowingOpenAd = false
                 isOpenAdShowPending = false
@@ -361,8 +370,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
                 callback.invoke()
             }
 
-            override fun onAdShowedFullScreenContent() {
-                super.onAdShowedFullScreenContent()
+            override fun onAdShowedFullScreenContent() = onMain {
                 AdKeys.isShowingOpenAd = true
                 isOpenAdShowPending = false
                 if (!FirebaseValue.OPEN_AD_BEFORE_ACTIVITY_SHOW_ENABLE) {
@@ -370,8 +378,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
                 }
             }
 
-            override fun onAdFailedToShowFullScreenContent(p0: AdError) {
-                super.onAdFailedToShowFullScreenContent(p0)
+            override fun onAdFailedToShowFullScreenContent(p0: FullScreenContentError) = onMain {
                 AdClickDurationTracker.adShowFail(
                     mContext, AdType.APP_OPEN, adRef, p0.message
                 )

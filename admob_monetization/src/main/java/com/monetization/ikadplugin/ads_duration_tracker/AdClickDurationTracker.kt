@@ -368,7 +368,9 @@ object AdClickDurationTracker : Application.ActivityLifecycleCallbacks {
         // The ads SDK's own activities (AdActivity, Audience Network screens) run in this
         // process right after a click: they are not the user coming back to the app.
         val name = activity.javaClass.name
-        if (name.startsWith("com.google.android.gms.ads") || name.startsWith("com.facebook.ads")) return
+        if (name.startsWith("com.google.android.libraries.ads") || name.startsWith("com.google.android.gms.ads") ||
+            name.startsWith("com.facebook.ads")
+        ) return
         AdKeys.skipNextOpenAd = false
     }
 

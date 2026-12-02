@@ -71,3 +71,9 @@ dependencies {
     implementation("androidx.compose.foundation:foundation:1.12.1")
 
 }
+
+// Next-Gen GMA SDK: keep the legacy SDK off the classpath (mediation adapters pull it in).
+configurations.configureEach {
+    exclude(group = "com.google.android.gms", module = "play-services-ads")
+    exclude(group = "com.google.android.gms", module = "play-services-ads-lite")
+}

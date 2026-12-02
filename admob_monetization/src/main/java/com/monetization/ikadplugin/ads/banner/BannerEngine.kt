@@ -9,12 +9,17 @@ import android.widget.LinearLayout
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
-import com.google.ads.mediation.admob.AdMobAdapter
-import com.google.android.gms.ads.AdListener
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.AdSize
-import com.google.android.gms.ads.AdView
-import com.google.android.gms.ads.LoadAdError
+import com.google.android.libraries.ads.mobile.sdk.banner.AdSize
+import com.google.android.libraries.ads.mobile.sdk.banner.AdView
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAd
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdEventCallback
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdRefreshCallback
+import com.google.android.libraries.ads.mobile.sdk.banner.BannerAdRequest
+import com.google.android.libraries.ads.mobile.sdk.common.AdLoadCallback
+import com.google.android.libraries.ads.mobile.sdk.common.AdValue
+import com.google.android.libraries.ads.mobile.sdk.common.LoadAdError
+import com.monetization.ikadplugin.ads.onMain
+import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.R
 import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.FirebaseValue
@@ -34,7 +39,7 @@ import java.lang.ref.WeakReference
  *   then any cached banner of the same size.
  * - Every AdView is built on a [MutableContextWrapper]: while cached it never pins the activity
  *   that preloaded it, and it is re-pointed to the activity that shows it.
- * - A displayed banner follows its screen: paused / resumed with it and destroyed with it.
+ * - A displayed banner is destroyed with its screen (Next-Gen pauses and resumes it itself).
  * - Auto-refresh of a displayed banner never puts it back into the cache.
  */
 internal class BannerEngine(private val collapsible: Boolean) {
@@ -127,60 +132,79 @@ internal class BannerEngine(private val collapsible: Boolean) {
 
     /**
      * Builds and loads an AdView. [onLoaded] / [onFailed] fire for the first load only:
-     * auto-refresh results of a banner already on screen are not re-reported.
+     * auto-refresh results arrive on [BannerAd.bannerAdRefreshCallback] and are not re-reported.
+     * Both callbacks run on the main thread.
      */
     private fun createAndLoad(
         activity: Activity,
         placement: String,
         isRectangle: Boolean,
         onLoaded: (AdView) -> Unit,
-        onFailed: (AdView) -> Unit
+        onFailed: (AdView?) -> Unit
     ) {
         val appContext = activity.applicationContext
         val adId = FetchConfig.getBannerId(placement)
-        val adView = AdView(MutableContextWrapper(activity))
-        adView.adUnitId = adId
-        adView.setAdSize(bannerSize(activity, isRectangle))
-        adView.onPaidEventListener = AdRevenueTracker.paidEventListener(
-            appContext, adType, placement, adId
-        ) { adView.responseInfo }
-
-        var firstResult = true
-        adView.adListener = object : AdListener() {
-            override fun onAdClicked() {
-                AdClickDurationTracker.startTracking(
-                    appContext, adType = adType, adIdReferenceName = placement
-                )
-            }
-
-            override fun onAdLoaded() {
-                if (!firstResult) return
-                firstResult = false
-                AdClickDurationTracker.adRequestMatch(
-                    appContext, adType = adType, adIdReferenceName = placement
-                )
-                onLoaded(adView)
-            }
-
-            override fun onAdFailedToLoad(error: LoadAdError) {
-                if (!firstResult) return // a failed refresh keeps the banner already shown
-                firstResult = false
-                AdClickDurationTracker.adRequestFail(
-                    appContext, adType = adType, adIdReferenceName = placement
-                )
-                onFailed(adView)
-            }
-        }
-
-        val requestBuilder = AdRequest.Builder()
-        if (collapsible) {
-            val extras = Bundle().apply { putString("collapsible", "bottom") }
-            requestBuilder.addNetworkExtrasBundle(AdMobAdapter::class.java, extras)
-        }
         AdClickDurationTracker.adRequestCalling(
             appContext, adType = adType, adIdReferenceName = placement
         )
-        adView.loadAd(requestBuilder.build())
+        val onUnavailable = {
+            AdClickDurationTracker.adRequestFail(
+                appContext, adType = adType, adIdReferenceName = placement
+            )
+            onFailed(null)
+        }
+        // Every SDK object is created only once the SDK is initialized: AdView and requests
+        // built earlier can throw in the Next-Gen SDK.
+        IkAdSdk.whenSdkReady(appContext, onUnavailable = onUnavailable) {
+            val adView = AdView(MutableContextWrapper(activity))
+            val requestBuilder = BannerAdRequest.Builder(adId, bannerSize(activity, isRectangle))
+            if (collapsible) {
+                requestBuilder.setGoogleExtrasBundle(Bundle().apply { putString("collapsible", "bottom") })
+            }
+            adView.loadAd(requestBuilder.build(), object : AdLoadCallback<BannerAd> {
+                override fun onAdLoaded(ad: BannerAd) {
+                    // A banner already on screen keeps auto-refreshing: stop it once the user is
+                    // premium (or ads are switched off) instead of serving ads until the screen closes.
+                    ad.bannerAdRefreshCallback = object : BannerAdRefreshCallback {
+                        override fun onAdRefreshed() = onMain { removeIfAdsOff(adView) }
+                    }
+                    ad.adEventCallback = object : BannerAdEventCallback {
+                        override fun onAdPaid(value: AdValue) {
+                            AdRevenueTracker.onPaid(
+                                appContext, adType, placement, adId, value, ad.getResponseInfo()
+                            )
+                        }
+
+                        override fun onAdClicked() = onMain {
+                            AdClickDurationTracker.startTracking(
+                                appContext, adType = adType, adIdReferenceName = placement
+                            )
+                        }
+                    }
+                    onMain {
+                        AdClickDurationTracker.adRequestMatch(
+                            appContext, adType = adType, adIdReferenceName = placement
+                        )
+                        onLoaded(adView)
+                    }
+                }
+
+                override fun onAdFailedToLoad(adError: LoadAdError) = onMain {
+                    AdClickDurationTracker.adRequestFail(
+                        appContext, adType = adType, adIdReferenceName = placement
+                    )
+                    onFailed(adView)
+                }
+            })
+        }
+    }
+
+    private fun removeIfAdsOff(adView: AdView) {
+        if (!AdSharedPreference.getInstance(adView.context).isAppPurchased && !FirebaseValue.ALL_ADS_OFF_ENABLE) return
+        val frame = adView.parent as? ViewGroup
+        frame?.removeView(adView)
+        NativeViewPopulate.destroyBannerView(adView)
+        frame?.visibility = View.GONE
     }
 
     // endregion
@@ -203,7 +227,7 @@ internal class BannerEngine(private val collapsible: Boolean) {
         })
     }
 
-    /** A displayed banner pauses, resumes and is destroyed together with its screen. */
+    /** A displayed banner is destroyed together with its screen. */
     private fun bindToScreen(adView: AdView, owner: LifecycleOwner?) {
         owner ?: return
         val lifecycle = owner.lifecycle
@@ -221,14 +245,6 @@ internal class BannerEngine(private val collapsible: Boolean) {
         adView: AdView
     ) : DefaultLifecycleObserver, NativeViewPopulate.Detachable {
         private val adViewRef = WeakReference(adView)
-
-        override fun onResume(owner: LifecycleOwner) {
-            adViewRef.get()?.resume()
-        }
-
-        override fun onPause(owner: LifecycleOwner) {
-            adViewRef.get()?.pause()
-        }
 
         override fun onDestroy(owner: LifecycleOwner) {
             adViewRef.get()?.let { view ->
@@ -318,7 +334,7 @@ internal class BannerEngine(private val collapsible: Boolean) {
             },
             onFailed = { adView ->
                 activeFrameLoads--
-                adView.destroy()
+                adView?.destroy()
                 if (isCurrent(request)) hideFrame(request)
             }
         )
@@ -349,7 +365,7 @@ internal class BannerEngine(private val collapsible: Boolean) {
                 },
                 onFailed = { adView ->
                     preloadsInFlight.remove(key)
-                    adView.destroy()
+                    adView?.destroy()
                     preloadWaiters.remove(key)?.forEach { if (isCurrent(it)) hideFrame(it) }
                 }
             )

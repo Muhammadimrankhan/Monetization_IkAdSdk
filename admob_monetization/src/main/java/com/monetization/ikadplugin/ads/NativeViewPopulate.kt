@@ -20,11 +20,11 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import java.lang.ref.WeakReference
-import com.google.android.gms.ads.AdSize
-import com.google.android.gms.ads.AdView
-import com.google.android.gms.ads.nativead.MediaView
-import com.google.android.gms.ads.nativead.NativeAd
-import com.google.android.gms.ads.nativead.NativeAdView
+import com.google.android.libraries.ads.mobile.sdk.banner.AdSize
+import com.google.android.libraries.ads.mobile.sdk.banner.AdView
+import com.google.android.libraries.ads.mobile.sdk.nativead.MediaView
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAd
+import com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView
 import com.monetization.ikadplugin.R
 import com.monetization.ikadplugin.ads.FirebaseValue.everyNativeCtaColorList
 import com.monetization.ikadplugin.ads.FirebaseValue.nativeAdsAttributionColorChange
@@ -39,9 +39,9 @@ object NativeViewPopulate {
         adViewType: Int,
         nativeCtaColorAdPosition: Int
     ) {
-        if (adViewType >= 3) {
-            val mediaView = adView.findViewById<MediaView>(R.id.ad_media)
-            adView.mediaView = mediaView
+        val mediaView: MediaView? =
+            if (adViewType >= 3) adView.findViewById(R.id.ad_media) else null
+        if (mediaView != null) {
             mediaView.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
                 override fun onChildViewAdded(parent: View?, child: View?) {
                     try {
@@ -136,7 +136,7 @@ object NativeViewPopulate {
             )
             adView.iconView?.visibility = View.VISIBLE
         }
-        adView.setNativeAd(nativeAd)
+        adView.registerNativeAd(nativeAd, mediaView)
         adView.setTag(R.id.ik_native_ad, nativeAd)
     }
 
@@ -314,7 +314,7 @@ object NativeViewPopulate {
             val adWidthPixels = bounds.width()
             val density: Float = activity.resources.displayMetrics.density
             val adWidth = (adWidthPixels / density).toInt()
-            return AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, adWidth)
+            return AdSize.getLargeAnchoredAdaptiveBannerAdSize(activity, adWidth)
         } else {
             val display = activity.windowManager.defaultDisplay
             val outMetrics = DisplayMetrics()
@@ -322,7 +322,7 @@ object NativeViewPopulate {
             val widthPixels = outMetrics.widthPixels.toFloat()
             val density = outMetrics.density
             val adWidth = (widthPixels / density).toInt()
-            return AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, adWidth)
+            return AdSize.getLargeAnchoredAdaptiveBannerAdSize(activity, adWidth)
         }
     }
 }
