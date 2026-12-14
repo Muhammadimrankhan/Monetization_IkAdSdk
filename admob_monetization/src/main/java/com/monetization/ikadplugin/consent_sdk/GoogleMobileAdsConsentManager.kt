@@ -37,6 +37,14 @@ class GoogleMobileAdsConsentManager private constructor(context: Context) {
     val canRequestAds: Boolean
         get() = consentInformation.canRequestAds()
 
+    /**
+     * True once requestConsentInfoUpdate succeeded in this process. An offline launch leaves it
+     * false, so the SDK asks again when the internet comes back.
+     */
+    @Volatile
+    var isConsentInfoUpdated = false
+        private set
+
     /** Helper variable to determine if the privacy options form is required. */
     val isPrivacyOptionsRequired: Boolean
         get() =
@@ -73,6 +81,7 @@ class GoogleMobileAdsConsentManager private constructor(context: Context) {
             activity,
             params,
             {
+                isConsentInfoUpdated = true
                 UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
                     // Consent has been gathered.
                     onConsentGatheringCompleteListener.consentGatheringComplete(formError)

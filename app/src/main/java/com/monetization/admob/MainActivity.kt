@@ -110,6 +110,8 @@ class MainActivity : AppCompatActivity() {
             if (BuildConfig.DEBUG) qaNetworkConfig() else releaseNetworkConfig
         )
 
+        // XML screens re-populate their frames here after an offline start (QA: log only).
+        IkAdSdk.setOnAdsAvailableListener { QaLog.log("[xml] onAdsAvailable: re-populate XML frames") }
         IkAdSdk.startSplash(this) { canRequestAds ->
             QaLog.log("Consent finished: canRequestAds=$canRequestAds")
             (application as? IkAdPluginAppClass)?.apply {

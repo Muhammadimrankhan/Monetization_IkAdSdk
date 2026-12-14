@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.android.libraries.ads.mobile.sdk.banner.AdView
 import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.NativeViewPopulate
+import com.monetization.ikadplugin.network_instance.IkAdSdk
 import com.monetization.ikadplugin.one_time_purchase.ProductsPurchaseHelper
 import com.monetization.ikadplugin.subscription.SubscriptionHelper
 import kotlinx.coroutines.Job
@@ -133,6 +134,10 @@ abstract class InlineAdViewModel internal constructor(
             else -> Lifecycle.State.CREATED
         }
         slotLifecycle.moveTo(target)
+        if (retryWhenVisible && target.isAtLeast(Lifecycle.State.STARTED)) {
+            retryWhenVisible = false
+            if (_state.value == AdSlotState.Hidden) _refreshTick.value++
+        }
     }
 
     /** The slot left composition (navigation, scroll-out): pause ads and drop the activity. */
@@ -157,6 +162,27 @@ abstract class InlineAdViewModel internal constructor(
 
     /** Changes when the screen came back while the slot stayed composed: the slot reloads. */
     internal val refreshTick: StateFlow<Int> = _refreshTick.asStateFlow()
+
+    init {
+        // Started offline (or lost the internet): an empty slot loads as soon as ads are
+        // available again, without waiting for the user to leave and re-enter the screen.
+        // A slot showing an ad is left alone.
+        // A slot whose screen is not visible (back stack, background) waits until it is, so no
+        // ad is loaded where nobody can see it.
+        viewModelScope.launch {
+            IkAdSdk.adsAvailableEvents.collect {
+                if (_state.value != AdSlotState.Hidden) return@collect
+                if (slotLifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    _refreshTick.value++
+                } else {
+                    retryWhenVisible = true
+                }
+            }
+        }
+    }
+
+    /** Ads became available while this slot's screen was not visible: retry once it is. */
+    private var retryWhenVisible = false
 
     private var refreshPending = false
     private var watchedLifecycle: Lifecycle? = null

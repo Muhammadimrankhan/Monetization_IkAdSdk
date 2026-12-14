@@ -7,6 +7,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 
 class InternetController private constructor(context: Context) {
@@ -35,6 +38,41 @@ class InternetController private constructor(context: Context) {
         }
             return false
         }
+
+    private val _online = MutableStateFlow(isInternetConnected)
+
+    /**
+     * Live "device has validated internet" state, updated by a default-network callback once
+     * [startWatching] ran. Ads use its false -> true change to recover after an offline start.
+     */
+    val online: StateFlow<Boolean> = _online.asStateFlow()
+
+    @Volatile
+    private var watching = false
+
+    /** Registers the default-network callback once; safe to call repeatedly. */
+    fun startWatching() {
+        if (watching) return
+        watching = true
+        try {
+            connectivityManager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    _online.value = capabilities.isNetworkCapabilitiesValid()
+                }
+
+                override fun onLost(network: Network) {
+                    _online.value = isInternetConnected
+                }
+
+                override fun onUnavailable() {
+                    _online.value = false
+                }
+            })
+        } catch (e: Exception) {
+            watching = false
+            android.util.Log.w("IkAdSdk", "Network callback registration failed", e)
+        }
+    }
 
     private fun NetworkCapabilities?.isNetworkCapabilitiesValid(): Boolean = when {
         this == null -> false

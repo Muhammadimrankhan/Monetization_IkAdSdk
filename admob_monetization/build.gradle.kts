@@ -50,7 +50,7 @@ android {
     }
 }
 group = "com.github.Muhammadimrankhan"
-version = "0.5.0_nextgen"
+version = "0.6.0_nextgen"
 
 
 afterEvaluate {
@@ -60,7 +60,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.Muhammadimrankhan"
                 artifactId = "Monetization_IkAdSdk"
-                version = "0.5.0_nextgen"
+                version = "0.6.0_nextgen"
             }
         }
     }

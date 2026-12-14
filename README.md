@@ -553,6 +553,28 @@ Then start app open ads (after consent, never before):
 (application as MyApplication).initOpenAd(adReference = "open_app", enable = true)
 ```
 
+### Offline start: ads recover when the internet comes back
+
+If the app starts offline, consent cannot be asked and no ad loads. `startSplash()` keeps
+watching the network. When the internet comes back:
+
+1. The SDK asks for consent and initialises MobileAds. If the app is in the background, it waits
+   until an activity is on screen, because the consent form needs one.
+2. It then retries every format, without a restart:
+   - the app open ad and the last interstitial / rewarded interstitial preload load again;
+   - Compose native and banner slots that are empty load again. A slot whose screen is not
+     visible waits until it is, and a slot already showing an ad is left alone.
+3. XML native and banner frames are not reloaded by the SDK. Re-populate them in the listener:
+
+```kotlin
+IkAdSdk.setOnAdsAvailableListener {
+    // Main thread: ads can load again. Re-run your populateNativeAd / populateBannerAd calls.
+}
+```
+
+The same retry runs when the internet drops and comes back later in the session; consent is
+asked only once per process.
+
 ### Privacy options ("Manage consent") entry point
 
 Required in the EEA so users can change their choice later:
@@ -1264,7 +1286,8 @@ AdRevenueTracker.listener = AdRevenueListener { event ->
 | --- | --- |
 | `setCurrentActivity(activity: Activity?)` | Stores a `WeakReference` used by app open ads. |
 | `getCurrentActivity(): Activity?` | The current activity, or `null`. |
-| `startSplash(context, consentVerifyID, callback)` | Gathers UMP consent + initialises MobileAds. |
+| `startSplash(context, consentVerifyID, callback)` | Gathers UMP consent + initialises MobileAds; after an offline start, does both when the internet comes back. |
+| `setOnAdsAvailableListener(listener: (() -> Unit)?)` | Main-thread callback when ads can load again after an offline start or a lost connection (re-populate XML frames here). |
 | `initMobileSdk(context)` | Initialises MobileAds directly (off the main thread) when consent allows. |
 | `isConsentCheck: Boolean` | `true` after consent was successfully gathered this process. |
 | `nativeController` | `AdmobNativeAd` singleton. |

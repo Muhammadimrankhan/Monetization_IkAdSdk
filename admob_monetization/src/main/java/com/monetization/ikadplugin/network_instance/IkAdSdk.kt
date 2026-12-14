@@ -1,11 +1,14 @@
 package com.monetization.ikadplugin.network_instance
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
+import android.os.Bundle
 import android.content.pm.PackageManager
 import android.os.Build
 import com.google.android.libraries.ads.mobile.sdk.MobileAds
 import com.google.android.libraries.ads.mobile.sdk.initialization.InitializationConfig
+import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.NextGen
 import com.google.android.libraries.ads.mobile.sdk.common.RequestConfiguration
 import com.monetization.ikadplugin.BuildConfig
@@ -26,6 +29,9 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -84,6 +90,7 @@ object IkAdSdk {
     ) {
 
         val consentManager = GoogleMobileAdsConsentManager.getInstance(context)
+        startNetworkWatch(context)
         if (isConsentCheck) {
             consentCallback.invoke(consentManager.canRequestAds)
             return
@@ -97,6 +104,8 @@ object IkAdSdk {
         if (!AdSharedPreference.getInstance(context).isAppPurchased && InternetController.getInstance(context).isInternetConnected
         ) {
             consentManager.gatherConsent(context) { _ ->
+                // The consent request failed (e.g. the network dropped): retry later.
+                if (!consentManager.isConsentInfoUpdated) recoveryPending = true
                 if (context.isFinishing || context.isDestroyed) return@gatherConsent
                 initMobileSdk(context.applicationContext)
                 if (consentManager.canRequestAds) {
@@ -105,6 +114,9 @@ object IkAdSdk {
                 consentCallback.invoke(consentManager.canRequestAds)
             }
         } else {
+            // Offline start: consent could not be asked. When the internet comes back,
+            // recoverAds() asks for it, starts the SDK and tells the ad formats to load.
+            if (!AdSharedPreference.getInstance(context).isAppPurchased) recoveryPending = true
             initMobileSdk(context.applicationContext)
             consentCallback.invoke(consentManager.canRequestAds)
         }
@@ -262,6 +274,165 @@ object IkAdSdk {
             Log.e(TAG, "Ad failure callback failed", e)
         }
     }
+
+    // region recovery after an offline start
+
+    private val _adsAvailableEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /**
+     * Fires (main thread) when ads became requestable again after the internet came back:
+     * consent known, SDK ready. Compose slots that are empty retry on it.
+     */
+    internal val adsAvailableEvents: SharedFlow<Unit> = _adsAvailableEvents.asSharedFlow()
+
+    @Volatile
+    private var onAdsAvailableListener: (() -> Unit)? = null
+
+    /**
+     * Called on the main thread when ads can load again after the app started (or lost the
+     * internet) offline. XML screens can re-populate their native / banner frames here; Compose
+     * slots, the app open ad and preloaded interstitials retry on their own.
+     */
+    fun setOnAdsAvailableListener(listener: (() -> Unit)?) {
+        onAdsAvailableListener = listener
+    }
+
+    private val networkWatchStarted = AtomicBoolean(false)
+
+    /** Consent still has to be asked (offline start or failed request). Main thread. */
+    private var recoveryPending = false
+    private var consentRequestInFlight = false
+    private var resumedActivityRef: WeakReference<Activity>? = null
+
+    private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityResumed(activity: Activity) {
+            if (isAdsSdkActivity(activity)) return
+            resumedActivityRef = WeakReference(activity)
+            // Back in the app with the internet on while consent is still missing.
+            val internet = InternetController.getInstance(activity)
+            if (recoveryPending && (internet.online.value || internet.isInternetConnected)) {
+                recoverAds(activity.applicationContext)
+            }
+        }
+
+        override fun onActivityPaused(activity: Activity) {
+            if (resumedActivityRef?.get() === activity) resumedActivityRef = null
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityStarted(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+        override fun onActivityDestroyed(activity: Activity) {}
+    }
+
+    private fun isAdsSdkActivity(activity: Activity): Boolean {
+        val name = activity.javaClass.name
+        return name.startsWith("com.google.android.libraries.ads") ||
+            name.startsWith("com.google.android.gms.ads") ||
+            name.startsWith("com.google.android.ump") ||
+            name.startsWith("com.facebook.ads")
+    }
+
+    /** An activity that can host the consent form right now. */
+    private fun resumedActivity(): Activity? =
+        resumedActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?: getCurrentActivity()?.takeIf { !it.isFinishing && !it.isDestroyed && !isAdsSdkActivity(it) }
+
+    /** Watches the network once per process and recovers ads when it comes back. */
+    private fun startNetworkWatch(context: Context) {
+        if (!networkWatchStarted.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        (appContext as? Application)?.registerActivityLifecycleCallbacks(lifecycleCallbacks)
+        if (context is Activity && !isAdsSdkActivity(context)) {
+            resumedActivityRef = WeakReference(context)
+        }
+        val internet = InternetController.getInstance(appContext)
+        internet.startWatching()
+        sdkScope.launch(Dispatchers.Main) {
+            var wasOnline = internet.online.value
+            internet.online.collect { online ->
+                if (online && !wasOnline) {
+                    Log.d(TAG, "Internet is back")
+                    recoverAds(appContext)
+                }
+                wasOnline = online
+            }
+        }
+    }
+
+    /**
+     * Internet is back (or the user returned with it on): ask for consent if this process never
+     * could, start the SDK, then tell every format to load. Main thread.
+     */
+    private fun recoverAds(context: Context) {
+        if (AdSharedPreference.getInstance(context).isAppPurchased) {
+            recoveryPending = false
+            return
+        }
+        val internet = InternetController.getInstance(context)
+        // The network callback can report the network validated a moment before activeNetwork
+        // does: trust either, and keep the retry pending when neither says online.
+        if (!internet.online.value && !internet.isInternetConnected) {
+            recoveryPending = true
+            return
+        }
+        val consentManager = GoogleMobileAdsConsentManager.getInstance(context)
+        if (!consentManager.isConsentInfoUpdated) {
+            if (consentRequestInFlight) return
+            // The consent form needs a visible activity: in the background, ask on the next resume.
+            val activity = if (AdGate.isAppInForeground()) resumedActivity() else null
+            if (activity == null) {
+                recoveryPending = true // asked on the next activity resume
+                Log.d(TAG, "Consent is needed: waiting for the app to be on screen")
+                return
+            }
+            recoveryPending = false
+            consentRequestInFlight = true
+            Log.d(TAG, "Internet is back: requesting consent")
+            consentManager.gatherConsent(activity) { _ ->
+                NextGen.onMain {
+                    consentRequestInFlight = false
+                    if (!consentManager.isConsentInfoUpdated) {
+                        recoveryPending = true
+                        return@onMain
+                    }
+                    if (consentManager.canRequestAds) isConsentCheck = true
+                    announceWhenReady(context)
+                }
+            }
+            return
+        }
+        recoveryPending = false
+        announceWhenReady(context)
+    }
+
+    private fun announceWhenReady(context: Context) {
+        if (!GoogleMobileAdsConsentManager.getInstance(context).canRequestAds) {
+            Log.d(TAG, "Internet is back but consent does not allow ads")
+            return
+        }
+        whenSdkReady(
+            context,
+            onUnavailable = { Log.w(TAG, "Internet is back but the ads SDK is not ready") }
+        ) {
+            Log.d(TAG, "Ads available again after the internet came back")
+            _adsAvailableEvents.tryEmit(Unit)
+            runCatching { AdmobOpenAppAd.getInstance().onAdsAvailable() }
+                .onFailure { Log.w(TAG, "App open retry failed", it) }
+            runCatching { AdmobInterstitialAd.getInstance().onAdsAvailable() }
+                .onFailure { Log.w(TAG, "Interstitial retry failed", it) }
+            runCatching { AdmobRewardedInterstitialAd.getInstance().onAdsAvailable() }
+                .onFailure { Log.w(TAG, "Rewarded interstitial retry failed", it) }
+            try {
+                onAdsAvailableListener?.invoke()
+            } catch (e: Exception) {
+                Log.w(TAG, "onAdsAvailable listener failed", e)
+            }
+        }
+    }
+
+    // endregion
 
     /**
      * Runs [block] on the main thread once the SDK can load ads. Loading before initialization

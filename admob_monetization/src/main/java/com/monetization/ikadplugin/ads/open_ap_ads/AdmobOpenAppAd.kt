@@ -180,6 +180,12 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
         }
     }
 
+    /** Ads became requestable after an offline start: load the app open ad for the next show. */
+    internal fun onAdsAvailable() {
+        if (appContext == null || !openAdEnable) return
+        fetchAd()
+    }
+
     private fun fetchAd() {
 
         val ctx = appContext ?: return

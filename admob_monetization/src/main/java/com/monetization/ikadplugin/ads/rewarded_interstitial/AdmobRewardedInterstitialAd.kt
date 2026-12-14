@@ -365,6 +365,8 @@ class AdmobRewardedInterstitialAd {
         mContext: Activity,
         interstitialControllerListener: RewardedInterstitialControllerListener
     ) {
+        wantedPreloadPlacement = adIdReferenceName
+        wantedPreloadContext = mContext.applicationContext
         if (hasReadyAd()) {
             interstitialControllerListener.onAdLoaded()
             return
@@ -375,6 +377,18 @@ class AdmobRewardedInterstitialAd {
         }
         preloadListener = interstitialControllerListener
         requestAd(adIdReferenceName, mContext, onDemand = false)
+    }
+
+    /** Last placement the app asked to preload, retried when ads become available again. */
+    private var wantedPreloadPlacement: String? = null
+    private var wantedPreloadContext: Context? = null
+
+    /** Ads became requestable after an offline start: redo the preload that was refused. */
+    internal fun onAdsAvailable() {
+        val placement = wantedPreloadPlacement ?: return
+        val context = wantedPreloadContext ?: return
+        if (hasReadyAd() || isLoadInFlight()) return
+        requestAd(placement, context, onDemand = false)
     }
 
     // endregion
