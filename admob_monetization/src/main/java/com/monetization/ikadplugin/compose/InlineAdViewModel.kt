@@ -169,10 +169,24 @@ abstract class InlineAdViewModel internal constructor(
 
     private enum class StopCause { NONE, PENDING, LEFT_SCREEN, FULL_SCREEN_AD, BACKGROUND }
 
+    /**
+     * Home slots: keep a shown ad forever (no refresh on return), but when the slot is empty
+     * (failed, no fill, timed out) coming back to the screen requests again, even if the slot
+     * stayed composed the whole time (e.g. the other screens are separate activities).
+     */
+    internal var retryWhenEmpty = false
+
+    private fun retryIfEmpty() {
+        if (retryWhenEmpty && _state.value == AdSlotState.Hidden) _refreshTick.value++
+    }
+
     private val screenObserver = LifecycleEventObserver { _, event ->
         when (event) {
             Lifecycle.Event.ON_STOP -> onScreenStopped()
-            Lifecycle.Event.ON_START -> onScreenReturned()
+            Lifecycle.Event.ON_START -> {
+                onScreenReturned()
+                retryIfEmpty()
+            }
             Lifecycle.Event.ON_DESTROY -> unwatchScreen()
             else -> Unit
         }

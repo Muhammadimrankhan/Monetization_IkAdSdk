@@ -1,5 +1,6 @@
 package com.monetization.admob.qa
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,6 +30,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.monetization.ikadplugin.ads.FirebaseValue
 import com.monetization.ikadplugin.compose.IkComposeBannerAd
+import com.monetization.ikadplugin.compose.IkComposeHomeBannerAd
+import com.monetization.ikadplugin.compose.IkComposeHomeCollapsibleBannerAd
+import com.monetization.ikadplugin.compose.IkComposeHomeNativeAd
 import com.monetization.ikadplugin.compose.IkComposeNativeAd
 import com.monetization.ikadplugin.compose.NativeAdSlot
 import com.monetization.ikadplugin.compose.rememberNativeAdViewModel
@@ -67,7 +71,7 @@ private fun NavButton(text: String, onClick: () -> Unit) {
 private fun NavQaApp(activity: ComponentActivity) {
     val nav = rememberNavController()
     NavHost(navController = nav, startDestination = "home") {
-        composable("home") { HomeScreen(nav) }
+        composable("home") { HomeScreen(activity, nav) }
         composable("feature") { FeatureScreen(activity, nav) }
         composable("detail") { DetailScreen(nav) }
     }
@@ -84,10 +88,18 @@ private fun Screen(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun HomeScreen(nav: NavController) = Screen {
+private fun HomeScreen(activity: ComponentActivity, nav: NavController) = Screen {
     var mode by rememberSaveable { mutableIntStateOf(0) } // only to refresh the label
-    BasicText("NAV HOME mode=${if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE) "PRELOAD" else "INSTANT"} $mode")
+    var recompositions by rememberSaveable { mutableIntStateOf(0) }
+    BasicText("NAV HOME mode=${if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE) "PRELOAD" else "INSTANT"} $mode r=$recompositions")
     NavButton("N-1. Open feature") { nav.navigate("feature") }
+    NavButton("N-8. Home recompose ($recompositions)") { recompositions++ }
+    NavButton("N-9. Open XML activity") {
+        activity.startActivity(Intent(activity, XmlQaActivity::class.java))
+    }
+    NavButton("N-10. Feature, popUpTo home inclusive") {
+        nav.navigate("feature") { popUpTo("home") { inclusive = true } }
+    }
     NavButton("N-2. Toggle native+banner preload") {
         val on = !FirebaseValue.NATIVE_PRE_LOAD_ENABLE
         FirebaseValue.NATIVE_PRE_LOAD_ENABLE = on
@@ -102,17 +114,26 @@ private fun HomeScreen(nav: NavController) = Screen {
         QaLog.log("native/banner buffer size=$size")
         mode++
     }
+    // Home ads: once shown, never requested again in this activity; retried while empty.
+    IkComposeHomeNativeAd(activity, "home_native", enable = true, adViewType = 1)
+    IkComposeHomeBannerAd(activity, "bottom_banner", enable = true)
+    IkComposeHomeCollapsibleBannerAd(activity, "collapse_banner", enable = true)
 }
 
 @Composable
 private fun FeatureScreen(activity: ComponentActivity, nav: NavController) = Screen {
     var recompositions by rememberSaveable { mutableIntStateOf(0) }
-    val slotVm = rememberNativeAdViewModel("home_native")
+    val slotVm = rememberNativeAdViewModel("details_native")
     val slotState by slotVm.state.collectAsState()
     BasicText("NAV FEATURE recompose=$recompositions slot=$slotState")
     NavButton("N-3. Recompose ($recompositions)") { recompositions++ }
     NavButton("N-4. Open detail") { nav.navigate("detail") }
-    NavButton("N-5. Back to home") { nav.popBackStack() }
+    NavButton("N-5. Back to home") {
+        // After N-10 home is no longer on the back stack: navigate to it afresh.
+        if (!nav.popBackStack("home", inclusive = false)) nav.navigate("home") {
+            popUpTo("feature") { inclusive = true }
+        }
+    }
     IkComposeNativeAd(activity, "details_native", enable = true, adViewType = 1)
     NativeAdSlot(activity, slotVm, enable = true, adViewType = 4)
     IkComposeBannerAd(activity, "home_banner", enable = true)

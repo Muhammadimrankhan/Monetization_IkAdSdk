@@ -888,6 +888,19 @@ Two layers are available:
 
    On every screen visit a preloaded (Firebase preload on) or cached ad shows at once; in instant
    mode the slot shows the shimmer on that screen until the ad loads.
+3. **Home screen ads** (`IkComposeHomeNativeAd`, `IkComposeHomeBannerAd`,
+   `IkComposeHomeCollapsibleBannerAd`) — same parameters as the simple composables. Once a home
+   ad is on screen it is kept for the life of the activity: coming back to home from any screen
+   (back, `popUpTo`, another activity), a full-screen ad, background, rotation and recomposition
+   never request again. While it is not showing (failed, no fill, timed out), every return to home
+   requests again. The ViewModel lives in the activity, so the ad survives the home nav entry
+   being popped and recreated. Use one call per placement on the home screen.
+
+```kotlin
+IkComposeHomeNativeAd(activity, "home_native", enable = true)
+IkComposeHomeBannerAd(activity, "home_banner", enable = true)
+IkComposeHomeCollapsibleBannerAd(activity, "collapse_banner", enable = true)
+```
 
 ```kotlin
 import com.monetization.ikadplugin.compose.IkComposeBannerAd
@@ -1315,6 +1328,9 @@ AdRevenueTracker.listener = AdRevenueListener { event ->
 | `IkComposeRewardedInterstitialController` | `@Stable` controller |
 | `NativeAdSlot(activity, viewModel, enable, modifier, adViewType, nativeCtaColorAdPosition, loadNewAd, refreshOnReturn)` | `@Composable` |
 | `BannerAdSlot(activity, viewModel, enable, modifier, isRectangleBanner, loadNewAd, refreshOnReturn)` | `@Composable` |
+| `IkComposeHomeNativeAd(activity, adIdNativeReference, enable, modifier, adViewType, loadNewAd, nativeCtaColorAdPosition)` | `@Composable` |
+| `IkComposeHomeBannerAd(activity, adReference, enable, modifier, isRectangleBanner, loadNewAd)` | `@Composable` |
+| `IkComposeHomeCollapsibleBannerAd(activity, adReference, enable, modifier, loadNewAd)` | `@Composable` |
 | `NativeAdViewModel(placementKey)` | `ViewModel` |
 | `BannerAdViewModel(placementKey, collapsible)` | `ViewModel` |
 | `InlineAdViewModel` | shared base — `state: StateFlow<AdSlotState>`, `reset()` |

@@ -51,7 +51,7 @@ private fun BindSlotLifecycle(viewModel: InlineAdViewModel, activity: Activity, 
     }
     SideEffect {
         viewModel.refreshOnReturn = refreshOnReturn
-        if (refreshOnReturn) viewModel.watchScreen(lifecycleOwner, activity)
+        if (refreshOnReturn || viewModel.retryWhenEmpty) viewModel.watchScreen(lifecycleOwner, activity)
     }
     DisposableEffect(viewModel, lifecycleOwner) {
         val lifecycle = lifecycleOwner.lifecycle
