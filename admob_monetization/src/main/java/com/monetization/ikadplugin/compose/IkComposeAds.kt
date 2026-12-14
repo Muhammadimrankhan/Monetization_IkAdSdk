@@ -22,11 +22,10 @@ import com.monetization.ikadplugin.ads.rewarded_interstitial.RewardedInterstitia
  * The simple wrappers are ad slots with refreshOnReturn = true. Each call site gets
  * its own ViewModel (keyed by placement and position in the composition), so:
  * - a new screen gets a new request, and coming back to a screen after visiting another one
- *   requests a fresh ad;
- * - while the user stays on the screen, nothing requests again: recomposition, parameter-free
- *   re-entry of the composable (LazyColumn scroll out / in, if/else toggles), rotation, a
- *   full-screen ad closing back onto the screen and the app returning from background all keep
- *   the ad that is shown.
+ *   requests a fresh ad, with Navigation Compose and with screens switched by if / when;
+ * - while the user stays on the screen, nothing requests again: recomposition, LazyColumn scroll
+ *   out / in, rotation, a full-screen ad closing back onto the screen and the app returning from
+ *   background all keep the ad that is shown.
  * Changing enable / adViewType / isRectangleBanner / loadNewAd / nativeCtaColorAdPosition still
  * requests a new ad, because it is a different ad. When hidden (ads off, no fill) nothing is
  * emitted. Use one call per position: two calls for the same placement inside a loop need

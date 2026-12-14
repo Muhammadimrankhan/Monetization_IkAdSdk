@@ -877,13 +877,17 @@ Two layers are available:
      background keep the shown ad.
    Changing `enable`, `adViewType`, `isRectangleBanner`, `loadNewAd` or `nativeCtaColorAdPosition`
    still requests a new ad. "Screen" is the `NavBackStackEntry` with Navigation Compose, else the
-   activity; without Navigation, switching screens with `if` / `when` inside one activity keeps
-   the ad (use `NativeAdSlot` and call `viewModel.reset()` on leaving if you need a fresh one).
+   activity; without Navigation, switching screens with `if` / `when` inside one activity also
+   requests a fresh ad on every entry. An ad placed outside the `NavHost` (e.g. a `Scaffold`
+   bottom bar shared by every screen) stays composed and keeps its ad across screens.
    Two calls for the same placement inside a loop need `key(...) { }` so they don't share a slot.
 2. **Ad slots backed by a ViewModel** (`NativeAdSlot`, `BannerAdSlot`) — the ad view is owned by the
-   ViewModel, so navigating away and back re-shows the *same* loaded ad with no shimmer and no new
-   request (pass `refreshOnReturn = true` for the fresh-ad-per-visit behaviour of layer 1).
-   Prefer this for navigation-heavy apps.
+   ViewModel, with the same fresh-ad-per-visit behaviour as layer 1 by default
+   (`refreshOnReturn = true`). Pass `refreshOnReturn = false` to re-show the *same* loaded ad when
+   the user navigates away and back, with no shimmer and no new request.
+
+   On every screen visit a preloaded (Firebase preload on) or cached ad shows at once; in instant
+   mode the slot shows the shimmer on that screen until the ad loads.
 
 ```kotlin
 import com.monetization.ikadplugin.compose.IkComposeBannerAd
@@ -1007,8 +1011,8 @@ fun HomeRoute(activity: Activity) {
 Behaviour worth knowing:
 
 - The slot emits **nothing at all** while hidden, so it takes zero height (no empty gap).
-- A loaded ad is reused as-is when you return to the screen (unless `refreshOnReturn = true`); a
-  slot that failed to fill retries.
+- Returning to the screen requests a fresh ad (pass `refreshOnReturn = false` to reuse the loaded
+  one); a slot that failed to fill retries.
 - Recomposition alone never triggers a reload — only a change to the request inputs does.
 - The ViewModel observes the purchase flow and hides itself the moment the user buys premium.
 - `BannerAdViewModel.onCleared()` destroys the `AdView` (and the collapsible cache, when `collapsible = true`).

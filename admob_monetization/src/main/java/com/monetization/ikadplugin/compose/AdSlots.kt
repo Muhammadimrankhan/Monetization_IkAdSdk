@@ -7,12 +7,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.util.UUID
 
 /**
  * One [NativeAdViewModel] per placement, scoped to the current ViewModelStoreOwner (screen /
@@ -37,6 +40,15 @@ fun rememberBannerAdViewModel(placementKey: String, collapsible: Boolean = false
 @Composable
 private fun BindSlotLifecycle(viewModel: InlineAdViewModel, activity: Activity, refreshOnReturn: Boolean) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    if (refreshOnReturn) {
+        // The token lives in rememberSaveable: it is kept across LazyColumn scroll out / in,
+        // rotation and a back-stack entry coming back, and is new when the slot enters the screen
+        // afresh (screens switched with if / when, where the screen lifecycle never stops). A new
+        // token makes the next load() request a fresh ad. Runs during composition, so before the
+        // slot's LaunchedEffect calls load().
+        val token = rememberSaveable { UUID.randomUUID().toString() }
+        remember(viewModel, token) { viewModel.onSlotEntered(token) }
+    }
     SideEffect {
         viewModel.refreshOnReturn = refreshOnReturn
         if (refreshOnReturn) viewModel.watchScreen(lifecycleOwner, activity)
@@ -57,16 +69,19 @@ private fun BindSlotLifecycle(viewModel: InlineAdViewModel, activity: Activity, 
 /**
  * Renders the native ad owned by [viewModel].
  *
- * Recomposition, scrolling a LazyColumn item out and back, and rotating show the *same* loaded
- * ad again: the view lives in the ViewModel, so there is no shimmer and no new ad request. If the
- * last attempt failed, coming back requests a fresh ad. While the slot is hidden (suppressed or
- * unfilled) nothing is emitted, so it takes up no height. In a Compose preview nothing is
- * rendered and no ad is requested.
+ * When the screen shows, a preloaded (or cached) ad is shown at once; otherwise the slot shows
+ * the shimmer on the screen until the ad loads. Recomposition, scrolling a LazyColumn item out
+ * and back, and rotating show the *same* loaded ad again: the view lives in the ViewModel, so
+ * there is no shimmer and no new ad request. If the last attempt failed, coming back requests a
+ * fresh ad. While the slot is hidden (suppressed or unfilled) nothing is emitted, so it takes up
+ * no height. In a Compose preview nothing is rendered and no ad is requested.
  *
- * @param refreshOnReturn false (default): leaving the screen and returning shows the same ad.
- * true: returning to the screen after visiting another one requests a fresh ad. A full-screen ad
+ * @param refreshOnReturn true (default): returning to the screen after visiting another one
+ * requests a fresh ad. false: leaving the screen and returning shows the same ad. A full-screen ad
  * closing back onto this screen, or the app coming back from background, does not count as a
- * return. The screen is the NavBackStackEntry with Navigation Compose, else the activity.
+ * return. The screen is the NavBackStackEntry with Navigation Compose, else the activity; a slot
+ * that leaves composition and enters it afresh (screens switched with if / when) also counts as a
+ * return, while LazyColumn scroll out / in does not.
  */
 @Composable
 fun NativeAdSlot(
@@ -77,7 +92,7 @@ fun NativeAdSlot(
     adViewType: Int = 1,
     nativeCtaColorAdPosition: Int = -1,
     loadNewAd: Boolean = false,
-    refreshOnReturn: Boolean = false,
+    refreshOnReturn: Boolean = true,
 ) {
     if (LocalInspectionMode.current) return
     val state by viewModel.state.collectAsState()
@@ -114,7 +129,7 @@ fun BannerAdSlot(
     modifier: Modifier = Modifier,
     isRectangleBanner: Boolean = false,
     loadNewAd: Boolean = false,
-    refreshOnReturn: Boolean = false,
+    refreshOnReturn: Boolean = true,
 ) {
     if (LocalInspectionMode.current) return
     val state by viewModel.state.collectAsState()

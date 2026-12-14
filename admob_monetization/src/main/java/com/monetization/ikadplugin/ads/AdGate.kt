@@ -87,16 +87,25 @@ internal object AdGate {
     fun now(): Long = SystemClock.elapsedRealtime()
 
     /**
-     * Last time a full-screen ad (interstitial, rewarded, app open) was about to show, was
-     * dismissed or failed to show. Inline slots use it to tell "the screen was covered by an ad"
-     * apart from "the user went to another screen".
+     * Last time a full-screen ad (interstitial, rewarded, app open) was about to show. Inline
+     * slots use it to tell "the screen was covered by an ad" apart from "the user went to another
+     * screen".
      */
     @Volatile
-    var lastFullScreenAdEventAt: Long = 0L
+    var lastFullScreenAdShowAt: Long = 0L
         private set
 
-    fun noteFullScreenAdEvent() {
-        lastFullScreenAdEventAt = now()
+    /** Last time a full-screen ad was dismissed or failed to show. */
+    @Volatile
+    var lastFullScreenAdClosedAt: Long = 0L
+        private set
+
+    fun noteFullScreenAdShow() {
+        lastFullScreenAdShowAt = now()
+    }
+
+    fun noteFullScreenAdClosed() {
+        lastFullScreenAdClosedAt = now()
     }
 
     /** A full-screen ad is on screen right now. */

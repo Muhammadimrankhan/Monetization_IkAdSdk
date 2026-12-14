@@ -29,6 +29,9 @@
         <activity
             android:name=".qa.ComposeQaActivity"
             android:exported="false" />
+        <activity
+            android:name=".qa.ComposeNavQaActivity"
+            android:exported="false" />
 
     </application>
 

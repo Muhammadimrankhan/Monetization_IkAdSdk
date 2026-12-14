@@ -201,7 +201,7 @@ abstract class InlineAdViewModel internal constructor(
         if (!refreshOnReturn) return
         if (watchedActivityRef?.get()?.isChangingConfigurations == true) return // rotation
         stoppedAt = AdGate.now()
-        stopCause = if (fullScreenAdNear()) StopCause.FULL_SCREEN_AD else StopCause.PENDING
+        stopCause = if (coveredByFullScreenAd()) StopCause.FULL_SCREEN_AD else StopCause.PENDING
         stopCheckJob?.cancel()
         if (stopCause == StopCause.PENDING) {
             // The app's "went to background" state arrives ~700 ms after its last activity stops.
@@ -212,12 +212,20 @@ abstract class InlineAdViewModel internal constructor(
         }
     }
 
-    private fun fullScreenAdNear(): Boolean =
-        AdGate.isFullScreenAdShowing() ||
-            AdGate.now() - AdGate.lastFullScreenAdEventAt < FULL_SCREEN_WINDOW_MS
+    /**
+     * A full-screen ad is showing, or is about to (show() was called and nothing has closed
+     * since). An ad that has just closed does not count: a stop right after it is the app
+     * navigating on from onAdClosed, which is a real departure from the screen.
+     */
+    private fun coveredByFullScreenAd(): Boolean {
+        if (AdGate.isFullScreenAdShowing()) return true
+        val shownAt = AdGate.lastFullScreenAdShowAt
+        return shownAt > AdGate.lastFullScreenAdClosedAt &&
+            AdGate.now() - shownAt < FULL_SCREEN_WINDOW_MS
+    }
 
     private fun classifyStop(): StopCause = when {
-        fullScreenAdNear() -> StopCause.FULL_SCREEN_AD
+        coveredByFullScreenAd() -> StopCause.FULL_SCREEN_AD
         !AdGate.isAppInForeground() -> StopCause.BACKGROUND
         else -> StopCause.LEFT_SCREEN
     }
@@ -236,10 +244,11 @@ abstract class InlineAdViewModel internal constructor(
         val refresh = when (cause) {
             StopCause.LEFT_SCREEN -> true
             // Covered by an ad: refresh only if the user went on to another screen after the ad
-            // closed (e.g. navigate() in onAdClosed), not when the ad closes back onto this one.
+            // closed (e.g. navigate() in onAdClosed before the screen started again), not when
+            // the ad closes back onto this one.
             StopCause.FULL_SCREEN_AD -> {
-                val last = AdGate.lastFullScreenAdEventAt
-                last > since && AdGate.now() - last > FULL_SCREEN_WINDOW_MS
+                val closedAt = AdGate.lastFullScreenAdClosedAt
+                closedAt > since && AdGate.now() - closedAt > FULL_SCREEN_WINDOW_MS
             }
             else -> false
         }
@@ -247,6 +256,22 @@ abstract class InlineAdViewModel internal constructor(
             refreshPending = true
             _refreshTick.value++
         }
+    }
+
+    /** Token of the slot instance that last entered composition (see [onSlotEntered]). */
+    private var entryToken: String? = null
+
+    /**
+     * Called during composition by the simple composables with a token kept in
+     * `rememberSaveable`. The token survives what should keep the ad (LazyColumn scroll out / in,
+     * rotation, a back-stack entry coming back) and is new when the composable enters the screen
+     * afresh, e.g. screens switched with `if` / `when` in one activity, where the screen lifecycle
+     * never stops. A new token drops the shown ad, so the next load requests a fresh one.
+     */
+    internal fun onSlotEntered(token: String) {
+        val previous = entryToken
+        entryToken = token
+        if (previous != null && previous != token) refreshPending = true
     }
 
     // endregion

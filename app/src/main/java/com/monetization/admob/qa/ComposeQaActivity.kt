@@ -1,5 +1,6 @@
 package com.monetization.admob.qa
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -25,6 +27,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.monetization.ikadplugin.compose.BannerAdSlot
+import com.monetization.ikadplugin.compose.IkComposeBannerAd
+import com.monetization.ikadplugin.compose.IkComposeNativeAd
 import com.monetization.ikadplugin.compose.NativeAdSlot
 import com.monetization.ikadplugin.compose.rememberBannerAdViewModel
 import com.monetization.ikadplugin.compose.rememberIkComposeInterstitialAdPreLoad
@@ -67,7 +71,8 @@ private fun QaScreen(activity: ComponentActivity) {
         QaLog.addListener(listener)
         onDispose { QaLog.removeListener(listener) }
     }
-    var showSlots by remember { mutableStateOf(true) }
+    var showSlots by rememberSaveable { mutableStateOf(true) }
+    var screen by rememberSaveable { mutableStateOf("home") }
 
     val nativeVm1 = rememberNativeAdViewModel("home_native")
     val nativeVm2 = rememberNativeAdViewModel("details_native")
@@ -104,8 +109,32 @@ private fun QaScreen(activity: ComponentActivity) {
                 onAdFailed = { QaLog.log("[compose rewarded] onAdFailed") }
             )
         }
+        QaButton("C-7. Open Navigation Compose QA") {
+            activity.startActivity(Intent(activity, ComposeNavQaActivity::class.java))
+        }
         QaButton("C-3. Toggle slots (leave / re-enter composition)") {
             showSlots = !showSlots
+        }
+        // Simple composables with screens switched by if / when: every entry to "feature" must
+        // request a fresh native ad (IkAdSdk log), scroll / recomposition must not.
+        QaButton("C-4. Simple: open feature (screen=$screen)") { screen = "feature" }
+        QaButton("C-5. Simple: back to home") { screen = "home" }
+        // Feature open -> interstitial -> onAdClosed opens another activity -> back: the feature
+        // ad must refresh on return.
+        QaButton("C-6. Inter then open XML activity") {
+            inter.showInterstitialAdEveryClick(
+                enable = true,
+                onAdClosed = {
+                    QaLog.log("[compose inter] onAdClosed -> XmlQaActivity")
+                    activity.startActivity(Intent(activity, XmlQaActivity::class.java))
+                },
+                onSplashAdViewGone = { QaLog.log("[compose inter] ad on screen") }
+            )
+        }
+        if (screen == "feature") {
+            BasicText("FEATURE SCREEN")
+            IkComposeNativeAd(activity, "details_native", enable = true, adViewType = 1)
+            IkComposeBannerAd(activity, "home_banner", enable = true)
         }
         if (showSlots) {
             NativeAdSlot(activity, nativeVm1, enable = true, adViewType = 1)

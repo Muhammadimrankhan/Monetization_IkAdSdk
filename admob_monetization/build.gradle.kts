@@ -31,7 +31,7 @@ android {
             )
         }
     }
-    
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -50,7 +50,7 @@ android {
     }
 }
 group = "com.github.Muhammadimrankhan"
-version = "0.3.0_nextgen"
+version = "0.4.0_nextgen"
 
 
 afterEvaluate {
@@ -60,7 +60,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.Muhammadimrankhan"
                 artifactId = "Monetization_IkAdSdk"
-                version = "0.3.0_nextgen"
+                version = "0.4.0_nextgen"
             }
         }
     }

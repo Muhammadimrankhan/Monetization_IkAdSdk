@@ -72,6 +72,8 @@ dependencies {
     // Compose QA screen (ComposeQaActivity)
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.compose.foundation:foundation:1.12.1")
+    // Navigation Compose QA screen (ComposeNavQaActivity)
+    implementation("androidx.navigation:navigation-compose:2.10.1")
 
 }
 

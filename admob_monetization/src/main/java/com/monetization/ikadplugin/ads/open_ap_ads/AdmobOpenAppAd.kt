@@ -362,7 +362,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
             }
 
             override fun onAdDismissedFullScreenContent() = onMain {
-                AdGate.noteFullScreenAdEvent()
+                AdGate.noteFullScreenAdClosed()
                 mAppOpenAd = null
                 AdKeys.isShowingOpenAd = false
                 isOpenAdShowPending = false
@@ -380,7 +380,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
             }
 
             override fun onAdFailedToShowFullScreenContent(p0: FullScreenContentError) = onMain {
-                AdGate.noteFullScreenAdEvent()
+                AdGate.noteFullScreenAdClosed()
                 AdClickDurationTracker.adShowFail(
                     mContext, AdType.APP_OPEN, adRef, p0.message
                 )
@@ -393,7 +393,7 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
             }
         }
         try {
-            AdGate.noteFullScreenAdEvent()
+            AdGate.noteFullScreenAdShow()
             appOpenAd.show(mContext)
             AdClickDurationTracker.adShow(
                 mContext, adType = AdType.APP_OPEN, adIdReferenceName = adRef
