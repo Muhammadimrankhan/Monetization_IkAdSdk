@@ -1,63 +1,41 @@
 package com.monetization.ikadplugin.compose
 
 import android.app.Activity
-import android.view.ViewGroup
-import android.widget.LinearLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.currentCompositeKeyHash
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.viewinterop.AndroidView
-import com.monetization.ikadplugin.ads.NativeViewPopulate
-import com.monetization.ikadplugin.ads.banner.AdmobBannerAd
-import com.monetization.ikadplugin.ads.collapse.AdmobCollapsibleBannerAd
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.monetization.ikadplugin.ads.interstitial_ads.AdmobInterstitialAd
 import com.monetization.ikadplugin.ads.interstitial_ads.InterstitialControllerListener
-import com.monetization.ikadplugin.ads.native_ads.AdmobNativeAd
 import com.monetization.ikadplugin.ads.rewarded_interstitial.AdmobRewardedInterstitialAd
 import com.monetization.ikadplugin.ads.rewarded_interstitial.RewardedInterstitialControllerListener
 
 // region simple inline wrappers
 
-/**
- * A frame that lives as long as this composable stays in composition. Leaving composition
- * destroys the ad inside it (banners and natives), so nothing leaks.
+/*
+ * The simple wrappers are ad slots with refreshOnReturn = true. Each call site gets
+ * its own ViewModel (keyed by placement and position in the composition), so:
+ * - a new screen gets a new request, and coming back to a screen after visiting another one
+ *   requests a fresh ad;
+ * - while the user stays on the screen, nothing requests again: recomposition, parameter-free
+ *   re-entry of the composable (LazyColumn scroll out / in, if/else toggles), rotation, a
+ *   full-screen ad closing back onto the screen and the app returning from background all keep
+ *   the ad that is shown.
+ * Changing enable / adViewType / isRectangleBanner / loadNewAd / nativeCtaColorAdPosition still
+ * requests a new ad, because it is a different ad. When hidden (ads off, no fill) nothing is
+ * emitted. Use one call per position: two calls for the same placement inside a loop need
+ * `key(...) { }` around them, otherwise they share one ViewModel.
  */
-@Composable
-private fun rememberAdFrame(activity: Activity): LinearLayout {
-    val frame = remember(activity) {
-        LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-    }
-    DisposableEffect(frame) {
-        onDispose {
-            NativeViewPopulate.clearAdFrame(frame)
-            (frame.parent as? ViewGroup)?.removeView(frame)
-        }
-    }
-    return frame
-}
-
-@Composable
-private fun AdFrameHost(frame: LinearLayout, modifier: Modifier) {
-    AndroidView(modifier = modifier, factory = {
-        (frame.parent as? ViewGroup)?.removeView(frame)
-        frame
-    })
-}
 
 /**
- * Simple banner: loads once per composition (not on every recomposition) and destroys the
- * banner when it leaves composition. For ads that must survive navigation, scrolling and
- * rotation, use [BannerAdSlot].
+ * Simple banner. See the note above; for full control use [BannerAdSlot] with
+ * [rememberBannerAdViewModel].
  */
 @Composable
 fun IkComposeBannerAd(
@@ -69,21 +47,22 @@ fun IkComposeBannerAd(
     loadNewAd: Boolean = false
 ) {
     if (LocalInspectionMode.current) return
-    val frame = rememberAdFrame(activity)
-    LaunchedEffect(frame, adReference, enable, isRectangleBanner, loadNewAd) {
-        AdmobBannerAd.getInstance().populateBannerAd(
-            adReference = adReference,
-            context = activity,
-            enable = enable,
-            isRectangleBanner = isRectangleBanner,
-            adLayout = frame,
-            loadNewAd = loadNewAd
-        )
+    val hash = currentCompositeKeyHash
+    val viewModel: BannerAdViewModel = viewModel(key = "ik_simple_banner_${adReference}_$hash") {
+        BannerAdViewModel(adReference, collapsible = false)
     }
-    AdFrameHost(frame, modifier)
+    BannerAdSlot(
+        activity = activity,
+        viewModel = viewModel,
+        enable = enable,
+        modifier = modifier,
+        isRectangleBanner = isRectangleBanner,
+        loadNewAd = loadNewAd,
+        refreshOnReturn = true,
+    )
 }
 
-/** Simple collapsible banner; see [IkComposeBannerAd]. */
+/** Simple collapsible banner; same rules as [IkComposeBannerAd]. */
 @Composable
 fun IkComposeCollapsibleBannerAd(
     activity: Activity,
@@ -93,20 +72,21 @@ fun IkComposeCollapsibleBannerAd(
     loadNewAd: Boolean = false
 ) {
     if (LocalInspectionMode.current) return
-    val frame = rememberAdFrame(activity)
-    LaunchedEffect(frame, adReference, enable, loadNewAd) {
-        AdmobCollapsibleBannerAd.getInstance().populateAd(
-            adReference = adReference,
-            activity = activity,
-            enable = enable,
-            adFrame = frame,
-            loadNewAd = loadNewAd
-        )
+    val hash = currentCompositeKeyHash
+    val viewModel: BannerAdViewModel = viewModel(key = "ik_simple_collapse_${adReference}_$hash") {
+        BannerAdViewModel(adReference, collapsible = true)
     }
-    AdFrameHost(frame, modifier)
+    BannerAdSlot(
+        activity = activity,
+        viewModel = viewModel,
+        enable = enable,
+        modifier = modifier,
+        loadNewAd = loadNewAd,
+        refreshOnReturn = true,
+    )
 }
 
-/** Simple native ad; see [IkComposeBannerAd]. For lists and navigation use [NativeAdSlot]. */
+/** Simple native ad; same rules as [IkComposeBannerAd]. Full control: [NativeAdSlot]. */
 @Composable
 fun IkComposeNativeAd(
     context: Activity,
@@ -118,19 +98,20 @@ fun IkComposeNativeAd(
     nativeCtaColorAdPosition: Int = -1
 ) {
     if (LocalInspectionMode.current) return
-    val frame = rememberAdFrame(context)
-    LaunchedEffect(frame, adIdNativeReference, enable, adViewType, loadNewAd, nativeCtaColorAdPosition) {
-        AdmobNativeAd.getInstance().populateNativeAd(
-            adViewType = adViewType,
-            adIdNativeReference = adIdNativeReference,
-            context = context,
-            enable = enable,
-            adFrame = frame,
-            loadNewAd = loadNewAd,
-            nativeCtaColorAdPosition = nativeCtaColorAdPosition
-        )
+    val hash = currentCompositeKeyHash
+    val viewModel: NativeAdViewModel = viewModel(key = "ik_simple_native_${adIdNativeReference}_$hash") {
+        NativeAdViewModel(adIdNativeReference)
     }
-    AdFrameHost(frame, modifier)
+    NativeAdSlot(
+        activity = context,
+        viewModel = viewModel,
+        enable = enable,
+        modifier = modifier,
+        adViewType = adViewType,
+        nativeCtaColorAdPosition = nativeCtaColorAdPosition,
+        loadNewAd = loadNewAd,
+        refreshOnReturn = true,
+    )
 }
 
 // endregion

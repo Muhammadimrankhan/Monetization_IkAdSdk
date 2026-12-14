@@ -509,6 +509,7 @@ class AdmobRewardedInterstitialAd {
             }
 
             override fun onAdDismissedFullScreenContent() = onMain {
+                AdGate.noteFullScreenAdEvent()
                 FirebaseValue.IS_INTER_SHOWING = false
                 isShowInProgress = false
                 dismissLoading()
@@ -526,6 +527,7 @@ class AdmobRewardedInterstitialAd {
             }
 
             override fun onAdFailedToShowFullScreenContent(p0: FullScreenContentError) = onMain {
+                AdGate.noteFullScreenAdEvent()
                 AdClickDurationTracker.adShowFail(
                     activity, AdType.REWARDED_INTERSTITIAL, trackedPlacement, p0.message
                 )
@@ -539,6 +541,7 @@ class AdmobRewardedInterstitialAd {
             }
         }
         try {
+            AdGate.noteFullScreenAdEvent()
             ad.show(activity) { rewardItem -> onMain {
                 isRewardComplete = true
                 flowListener?.onUserEarnedReward(rewardItem.type, rewardItem.amount)

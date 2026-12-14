@@ -7,11 +7,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.libraries.ads.mobile.sdk.banner.AdView
+import com.monetization.ikadplugin.ads.AdGate
 import com.monetization.ikadplugin.ads.NativeViewPopulate
 import com.monetization.ikadplugin.one_time_purchase.ProductsPurchaseHelper
 import com.monetization.ikadplugin.subscription.SubscriptionHelper
@@ -142,6 +144,113 @@ abstract class InlineAdViewModel internal constructor(
 
     // endregion
 
+    // region refresh on return
+
+    /**
+     * Set by the slot on every composition. When true, coming back to the screen after leaving
+     * it requests a fresh ad; recomposition, scrolling the slot out and back, rotation, a
+     * full-screen ad shown over the screen and the app going to background keep the current ad.
+     */
+    internal var refreshOnReturn = false
+
+    private val _refreshTick = MutableStateFlow(0)
+
+    /** Changes when the screen came back while the slot stayed composed: the slot reloads. */
+    internal val refreshTick: StateFlow<Int> = _refreshTick.asStateFlow()
+
+    private var refreshPending = false
+    private var watchedLifecycle: Lifecycle? = null
+    private var watchedActivityRef: WeakReference<Activity>? = null
+
+    /** When the screen last stopped (0 = not stopped, or the stop was already handled). */
+    private var stoppedAt = 0L
+    private var stopCause = StopCause.NONE
+    private var stopCheckJob: Job? = null
+
+    private enum class StopCause { NONE, PENDING, LEFT_SCREEN, FULL_SCREEN_AD, BACKGROUND }
+
+    private val screenObserver = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_STOP -> onScreenStopped()
+            Lifecycle.Event.ON_START -> onScreenReturned()
+            Lifecycle.Event.ON_DESTROY -> unwatchScreen()
+            else -> Unit
+        }
+    }
+
+    /**
+     * Follows the screen's lifecycle ([owner] is the NavBackStackEntry with Navigation Compose,
+     * the activity otherwise). Unlike the slot lifecycle this observer stays registered while the
+     * slot is off screen, so a return is noticed even if the slot left composition first.
+     */
+    internal fun watchScreen(owner: LifecycleOwner, activity: Activity) {
+        watchedActivityRef = WeakReference(activity)
+        val lifecycle = owner.lifecycle
+        if (lifecycle === watchedLifecycle) return
+        watchedLifecycle?.removeObserver(screenObserver)
+        watchedLifecycle = lifecycle
+        lifecycle.addObserver(screenObserver)
+    }
+
+    private fun unwatchScreen() {
+        watchedLifecycle?.removeObserver(screenObserver)
+        watchedLifecycle = null
+    }
+
+    private fun onScreenStopped() {
+        if (!refreshOnReturn) return
+        if (watchedActivityRef?.get()?.isChangingConfigurations == true) return // rotation
+        stoppedAt = AdGate.now()
+        stopCause = if (fullScreenAdNear()) StopCause.FULL_SCREEN_AD else StopCause.PENDING
+        stopCheckJob?.cancel()
+        if (stopCause == StopCause.PENDING) {
+            // The app's "went to background" state arrives ~700 ms after its last activity stops.
+            stopCheckJob = viewModelScope.launch {
+                delay(STOP_CHECK_DELAY_MS)
+                if (stoppedAt != 0L && stopCause == StopCause.PENDING) stopCause = classifyStop()
+            }
+        }
+    }
+
+    private fun fullScreenAdNear(): Boolean =
+        AdGate.isFullScreenAdShowing() ||
+            AdGate.now() - AdGate.lastFullScreenAdEventAt < FULL_SCREEN_WINDOW_MS
+
+    private fun classifyStop(): StopCause = when {
+        fullScreenAdNear() -> StopCause.FULL_SCREEN_AD
+        !AdGate.isAppInForeground() -> StopCause.BACKGROUND
+        else -> StopCause.LEFT_SCREEN
+    }
+
+    /**
+     * The screen is coming back (it started again, or the slot is composed again before that).
+     * Decides once per stop whether the user had really left it.
+     */
+    private fun onScreenReturned() {
+        if (stoppedAt == 0L) return
+        val since = stoppedAt
+        val cause = if (stopCause == StopCause.PENDING) classifyStop() else stopCause
+        stoppedAt = 0L
+        stopCause = StopCause.NONE
+        stopCheckJob?.cancel()
+        val refresh = when (cause) {
+            StopCause.LEFT_SCREEN -> true
+            // Covered by an ad: refresh only if the user went on to another screen after the ad
+            // closed (e.g. navigate() in onAdClosed), not when the ad closes back onto this one.
+            StopCause.FULL_SCREEN_AD -> {
+                val last = AdGate.lastFullScreenAdEventAt
+                last > since && AdGate.now() - last > FULL_SCREEN_WINDOW_MS
+            }
+            else -> false
+        }
+        if (refresh) {
+            refreshPending = true
+            _refreshTick.value++
+        }
+    }
+
+    // endregion
+
     // region loading
 
     /**
@@ -157,6 +266,13 @@ abstract class InlineAdViewModel internal constructor(
         load: (frame: LinearLayout, onResult: (Boolean) -> Unit) -> Unit
     ) {
         val frame = frameFor(activity)
+
+        if (refreshOnReturn && stoppedAt != 0L) onScreenReturned()
+        if (refreshPending) {
+            refreshPending = false
+            // A request already in flight is fresh enough; otherwise drop the shown ad.
+            if (_state.value != AdSlotState.Loading) lastRequest = null
+        }
 
         if (_state.value == AdSlotState.Loading && lastRequest != null) return
         if (_state.value == AdSlotState.Loaded &&
@@ -194,6 +310,7 @@ abstract class InlineAdViewModel internal constructor(
 
     /** Drops the cached ad so the next entry to the screen requests a fresh one. */
     fun reset() {
+        refreshPending = false
         requestId++
         timeoutJob?.cancel()
         releaseFrame()
@@ -219,6 +336,7 @@ abstract class InlineAdViewModel internal constructor(
     }
 
     override fun onCleared() {
+        unwatchScreen()
         requestId++
         timeoutJob?.cancel()
         releaseFrame()
@@ -243,5 +361,11 @@ abstract class InlineAdViewModel internal constructor(
 
     private companion object {
         const val LOAD_TIMEOUT_MS = 20_000L
+
+        /** Wait after a stop before asking whether the app went to background. */
+        const val STOP_CHECK_DELAY_MS = 1_500L
+
+        /** A full-screen ad event this close to a stop / return means the ad caused it. */
+        const val FULL_SCREEN_WINDOW_MS = 2_000L
     }
 }

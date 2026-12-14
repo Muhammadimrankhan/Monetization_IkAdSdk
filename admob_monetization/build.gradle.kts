@@ -49,7 +49,7 @@ android {
     }
 }
 group = "com.github.Muhammadimrankhan"
-version = "0.2.0_nextgen"
+version = "0.3.0_nextgen"
 
 
 afterEvaluate {
@@ -59,7 +59,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.Muhammadimrankhan"
                 artifactId = "Monetization_IkAdSdk"
-                version = "0.2.0_nextgen"
+                version = "0.3.0_nextgen"
             }
         }
     }
@@ -87,7 +87,7 @@ dependencies {
     implementation("com.iabgpp:iabgpp-encoder:4.0.0")
 
     // Import the BoM for the Firebase platform
-    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
 
     // Add the dependency for the Analytics library
     // When using the BoM, you don't specify versions in Firebase library dependencies

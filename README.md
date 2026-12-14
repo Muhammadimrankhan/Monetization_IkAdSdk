@@ -867,11 +867,23 @@ and `onAdPurchased`.
 
 Two layers are available:
 
-1. **Stateless composables** (`IkComposeBannerAd`, `IkComposeCollapsibleBannerAd`, `IkComposeNativeAd`)
-   — thin `AndroidView` wrappers, ideal for single-screen apps.
+1. **Simple composables** (`IkComposeBannerAd`, `IkComposeCollapsibleBannerAd`, `IkComposeNativeAd`)
+   — a fresh ad per screen visit. They run on the ad slots below with `refreshOnReturn = true`, one
+   ViewModel per call site:
+   - a new screen requests a new ad, and coming back to a screen after visiting another one
+     requests a fresh ad;
+   - staying on the screen never requests again: recomposition, LazyColumn scroll out / in,
+     rotation, a full-screen ad closing back onto the screen and the app returning from
+     background keep the shown ad.
+   Changing `enable`, `adViewType`, `isRectangleBanner`, `loadNewAd` or `nativeCtaColorAdPosition`
+   still requests a new ad. "Screen" is the `NavBackStackEntry` with Navigation Compose, else the
+   activity; without Navigation, switching screens with `if` / `when` inside one activity keeps
+   the ad (use `NativeAdSlot` and call `viewModel.reset()` on leaving if you need a fresh one).
+   Two calls for the same placement inside a loop need `key(...) { }` so they don't share a slot.
 2. **Ad slots backed by a ViewModel** (`NativeAdSlot`, `BannerAdSlot`) — the ad view is owned by the
    ViewModel, so navigating away and back re-shows the *same* loaded ad with no shimmer and no new
-   request. Prefer this for navigation-heavy apps.
+   request (pass `refreshOnReturn = true` for the fresh-ad-per-visit behaviour of layer 1).
+   Prefer this for navigation-heavy apps.
 
 ```kotlin
 import com.monetization.ikadplugin.compose.IkComposeBannerAd
@@ -995,7 +1007,8 @@ fun HomeRoute(activity: Activity) {
 Behaviour worth knowing:
 
 - The slot emits **nothing at all** while hidden, so it takes zero height (no empty gap).
-- A loaded ad is reused as-is when you return to the screen; a slot that failed to fill retries.
+- A loaded ad is reused as-is when you return to the screen (unless `refreshOnReturn = true`); a
+  slot that failed to fill retries.
 - Recomposition alone never triggers a reload — only a change to the request inputs does.
 - The ViewModel observes the purchase flow and hides itself the moment the user buys premium.
 - `BannerAdViewModel.onCleared()` destroys the `AdView` (and the collapsible cache, when `collapsible = true`).
@@ -1296,8 +1309,8 @@ AdRevenueTracker.listener = AdRevenueListener { event ->
 | `rememberIkComposeRewardedInterstitialAdShowEveryClick(...)` | `@Composable` factory |
 | `IkComposeInterstitialController` | `@Stable` controller |
 | `IkComposeRewardedInterstitialController` | `@Stable` controller |
-| `NativeAdSlot(activity, viewModel, enable, modifier, adViewType, nativeCtaColorAdPosition, loadNewAd)` | `@Composable` |
-| `BannerAdSlot(activity, viewModel, enable, modifier, isRectangleBanner, loadNewAd)` | `@Composable` |
+| `NativeAdSlot(activity, viewModel, enable, modifier, adViewType, nativeCtaColorAdPosition, loadNewAd, refreshOnReturn)` | `@Composable` |
+| `BannerAdSlot(activity, viewModel, enable, modifier, isRectangleBanner, loadNewAd, refreshOnReturn)` | `@Composable` |
 | `NativeAdViewModel(placementKey)` | `ViewModel` |
 | `BannerAdViewModel(placementKey, collapsible)` | `ViewModel` |
 | `InlineAdViewModel` | shared base — `state: StateFlow<AdSlotState>`, `reset()` |

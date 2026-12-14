@@ -86,6 +86,23 @@ internal object AdGate {
 
     fun now(): Long = SystemClock.elapsedRealtime()
 
+    /**
+     * Last time a full-screen ad (interstitial, rewarded, app open) was about to show, was
+     * dismissed or failed to show. Inline slots use it to tell "the screen was covered by an ad"
+     * apart from "the user went to another screen".
+     */
+    @Volatile
+    var lastFullScreenAdEventAt: Long = 0L
+        private set
+
+    fun noteFullScreenAdEvent() {
+        lastFullScreenAdEventAt = now()
+    }
+
+    /** A full-screen ad is on screen right now. */
+    fun isFullScreenAdShowing(): Boolean =
+        FirebaseValue.IS_INTER_SHOWING || AdKeys.isShowingOpenAd
+
     fun logWarn(message: String, throwable: Throwable? = null) {
         Log.w(TAG, message, throwable)
     }

@@ -759,6 +759,7 @@ class AdmobInterstitialAd {
             }
         }
         try {
+            AdGate.noteFullScreenAdEvent()
             ad.show(activity)
             AdClickDurationTracker.adShow(
                 activity, adType = AdType.INTERSTITIAL, adIdReferenceName = trackedPlacement
@@ -777,6 +778,7 @@ class AdmobInterstitialAd {
     }
 
     private fun finishShow() {
+        AdGate.noteFullScreenAdEvent()
         FirebaseValue.IS_INTER_SHOWING = false
         isShowInProgress = false
         dismissLoading()
