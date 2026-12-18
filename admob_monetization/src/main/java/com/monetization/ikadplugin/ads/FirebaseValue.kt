@@ -6,7 +6,11 @@ object FirebaseValue {
 
     var REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = false
     var REWARDED_INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
+    /** Manual interstitial preload: one ad loaded with InterstitialAd.load() and kept ready. */
     var INTERSTITIAL_PRE_LOAD_ENABLE = false
+
+    /** Next-Gen preloader API for interstitials. Wins over INTERSTITIAL_PRE_LOAD_ENABLE when both are on. */
+    var NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE = false
     var INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE = true
 
     /** Next-Gen preloader buffer sizes (used only while the matching PRE_LOAD flag is on). */

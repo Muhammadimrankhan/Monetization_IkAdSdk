@@ -36,6 +36,7 @@ object FetchConfig {
             adsConfig.openAdBeforeActivityShowEnable
         FirebaseValue.SPLASH_INTERSTITIAL_CALL_ENABLE = adsConfig.splashInterstitialCallEnable
         FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE = adsConfig.interstitialPreloadEnable
+        FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE = adsConfig.nextGenInterstitialPreloadEnable
         FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE =
             adsConfig.interstitialPreloadProgressEnable
         FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE =

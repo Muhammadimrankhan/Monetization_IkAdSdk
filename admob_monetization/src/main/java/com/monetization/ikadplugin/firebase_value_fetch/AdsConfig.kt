@@ -38,5 +38,7 @@ data class AdsConfig(
     /** true: banners (anchored, rectangle, collapsible) come from the Next-Gen preloader. false (default): instant loading. */
     val bannerPreloadEnable: Boolean = false,
     /** Banners the preloader keeps ready per ad unit and banner size (preload mode only). */
-    val bannerPreloadBufferSize: Int = 1
+    val bannerPreloadBufferSize: Int = 1,
+    /** true: interstitials come from the Next-Gen preloader (wins over interstitialPreloadEnable). */
+    val nextGenInterstitialPreloadEnable: Boolean = false
 )

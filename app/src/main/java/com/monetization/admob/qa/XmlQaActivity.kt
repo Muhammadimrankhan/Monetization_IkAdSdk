@@ -108,12 +108,18 @@ class XmlQaActivity : AppCompatActivity() {
             pref.appAdPurchased = !pref.appAdPurchased
             QaLog.log("appAdPurchased=${pref.appAdPurchased}")
         }
-        // Simulate the Firebase preload values (interstitial + rewarded together).
-        button("10. Toggle preload mode (Firebase)") {
-            val on = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
-            FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE = on
-            FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = on
-            QaLog.log("preload mode=${if (on) "NEXT-GEN PRELOADER" else "INSTANT"}")
+        // Simulate the Firebase interstitial preload values: INSTANT -> MANUAL -> NEXT-GEN.
+        // Rewarded interstitial follows the Next-Gen mode only.
+        button("10. Cycle interstitial preload mode (Firebase)") {
+            val mode = when {
+                FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE -> "INSTANT"
+                FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE -> "NEXT-GEN PRELOADER"
+                else -> "MANUAL PRELOAD"
+            }
+            FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE = mode == "MANUAL PRELOAD"
+            FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE = mode == "NEXT-GEN PRELOADER"
+            FirebaseValue.REWARDED_INTERSTITIAL_PRE_LOAD_ENABLE = mode == "NEXT-GEN PRELOADER"
+            QaLog.log("preload mode=$mode")
         }
         button("11. Toggle buffer size 1/2 (Firebase)") {
             val size = if (FirebaseValue.INTERSTITIAL_PRELOAD_BUFFER_SIZE == 1) 2 else 1
@@ -132,7 +138,8 @@ class XmlQaActivity : AppCompatActivity() {
                 InterstitialAdPreloader.getConfiguration(QaTestIds.INTERSTITIAL)?.bufferSize
             }.getOrNull()
             QaLog.log(
-                "mode=${if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) "preload" else "instant"} " +
+                "manual=${FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE} nextGen=${FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE} " +
+                    "count=${FirebaseValue.allAppInterstitialAdCount}/${FirebaseValue.allAppInterstitialAdCountChange} hasAd=${IkAdSdk.interstitialController.hasAd()} " +
                     "inter buffered=$inter (preloader buffer=$interCfg) rewarded buffered=$rewarded"
             )
         }

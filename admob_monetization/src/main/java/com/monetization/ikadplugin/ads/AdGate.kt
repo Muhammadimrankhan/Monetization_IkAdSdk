@@ -112,6 +112,10 @@ internal object AdGate {
     fun isFullScreenAdShowing(): Boolean =
         FirebaseValue.IS_INTER_SHOWING || AdKeys.isShowingOpenAd
 
+    fun logInfo(message: String) {
+        Log.d(TAG, message)
+    }
+
     fun logWarn(message: String, throwable: Throwable? = null) {
         Log.w(TAG, message, throwable)
     }

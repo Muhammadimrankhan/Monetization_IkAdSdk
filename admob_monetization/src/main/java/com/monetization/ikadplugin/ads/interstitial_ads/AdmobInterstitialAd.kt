@@ -182,8 +182,32 @@ class AdmobInterstitialAd {
         return ad
     }
 
-    /** Preload mode is the Firebase INTERSTITIAL_PRE_LOAD_ENABLE flag: Next-Gen preloader. */
-    private val usePreloader: Boolean get() = FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+    /** NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE: ads come from the Next-Gen preloader API. */
+    private val usePreloader: Boolean get() = FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE
+
+    /**
+     * INTERSTITIAL_PRE_LOAD_ENABLE (and Next-Gen off): one ad is loaded with InterstitialAd.load()
+     * after every show and kept ready; a failed reload is retried one call before the counter.
+     */
+    private val useManualPreload: Boolean
+        get() = FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && !FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE
+
+    /** Either preload mode: a missing ad skips the turn instead of loading with a dialog. */
+    private val isPreloadMode: Boolean
+        get() = FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE || FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE
+
+    private var bothModesWarned = false
+
+    private fun warnIfBothModes() {
+        if (bothModesWarned) return
+        if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE) {
+            bothModesWarned = true
+            AdGate.logWarn(
+                "Interstitial: INTERSTITIAL_PRE_LOAD_ENABLE and NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE " +
+                        "are both on; the Next-Gen preloader is used."
+            )
+        }
+    }
 
     private fun hasReadyAd(): Boolean = cachedAd() != null || (usePreloader && preloader.hasAd())
 
@@ -370,6 +394,7 @@ class AdmobInterstitialAd {
                 }
                 return
             }
+            warnIfBothModes()
             if (onDemand) startOnDemandWait(context as? Activity, placement)
             preloaderContext = context.applicationContext
             if (usePreloader) {
@@ -562,8 +587,16 @@ class AdmobInterstitialAd {
         } else {
             FirebaseValue.allAppInterstitialAdCount++
             notifyAdClosedOnce()
-            if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
-                requestAd(placement, activity, onDemand = false)
+            when {
+                // Keeps the Next-Gen preloader running; it refills its buffer itself.
+                usePreloader -> requestAd(placement, activity, onDemand = false)
+                // Manual preload: the next call shows an ad, so make sure one is ready (or
+                // loading). This retries a reload that failed after the last show.
+                useManualPreload && FirebaseValue.allAppInterstitialAdCount >= threshold -> {
+                    val ready = hasReadyAd()
+                    AdGate.logInfo("Interstitial manual preload check before counter: ready=$ready")
+                    if (!ready) requestAd(placement, activity, onDemand = false)
+                }
             }
         }
     }
@@ -601,7 +634,7 @@ class AdmobInterstitialAd {
         runCounter(
             activity, adIdString,
             splashCounter = FirebaseValue.interstitialCounterStartSplash,
-            waitForMissingAd = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+            waitForMissingAd = !isPreloadMode
         )
     }
 
@@ -639,7 +672,7 @@ class AdmobInterstitialAd {
         runCounter(
             activity, adIdString,
             splashCounter = FirebaseValue.interstitialCounterStartSplash,
-            waitForMissingAd = !FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE
+            waitForMissingAd = !isPreloadMode
         )
     }
 
@@ -656,7 +689,7 @@ class AdmobInterstitialAd {
         }
         when {
             hasReadyAd() -> showReadyAd(activity, adIdString)
-            FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE -> {
+            isPreloadMode -> {
                 notifyAdClosedOnce()
                 requestAd(adIdString, activity, onDemand = false)
             }
@@ -698,7 +731,7 @@ class AdmobInterstitialAd {
     private fun showReadyAd(activity: Activity, placement: String) {
         isShowInProgress = true
         showStartedAt = AdGate.now()
-        if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE && !FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
+        if (isPreloadMode && !FirebaseValue.INTERSTITIAL_PRE_LOAD_PROGRESS_ENABLE) {
             showFullScreen(activity, placement)
         } else {
             loadingProgress(activity)
@@ -755,7 +788,7 @@ class AdmobInterstitialAd {
                     AdKeys.iapScreenShow = false
                     mInterstitialControllerListener?.onIapShow()
                 }
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
+                if (isPreloadMode) {
                     requestAd(reloadPlacement, activity, onDemand = false)
                 }
             }
@@ -767,7 +800,7 @@ class AdmobInterstitialAd {
                     activity, AdType.INTERSTITIAL, trackedPlacement, fullScreenContentError.message
                 )
                 finishShow()
-                if (FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE) {
+                if (isPreloadMode) {
                     requestAd(reloadPlacement, activity, onDemand = false)
                 }
             }

@@ -379,7 +379,9 @@ val adsConfig = AdsConfig(
     darkTheme = false,
     // Preload is off by default (instant loading); turn it on per format from Firebase.
     nativePreloadEnable = false,
-    bannerPreloadEnable = false
+    bannerPreloadEnable = false,
+    // Interstitial: interstitialPreloadEnable = manual preload, this one = Next-Gen preloader API.
+    nextGenInterstitialPreloadEnable = false
 )
 
 FetchConfig.assignRemoteConfigValues(adsConfig)
@@ -405,20 +407,21 @@ FetchConfig.assignRemoteConfigValues(adsConfig)
 | `allAdsOffEnable` | `Boolean` | `false` | **Kill switch** — when `true` every ad request in the SDK is skipped. |
 | `splashInterstitialCallEnable` | `Boolean` | `false` | Splash interstitial timing flag (`FirebaseValue.SPLASH_INTERSTITIAL_CALL_ENABLE`). |
 | `progressLoadingOpenAppEnable` | `Boolean` | `true` | Show the loading dialog before an app open ad. |
-| `interstitialPreloadEnable` | `Boolean` | `false` | `true`: the GMA Next-Gen **preloader** keeps `interstitialPreloadBufferSize` ads ready per ad unit and refills itself after every show. `false`: instant mode, one load when an ad is needed (with the loading dialog). Switching it off at runtime destroys the preloaders. |
-| `interstitialPreloadProgressEnable` | `Boolean` | `false` | Show the ~1s loading dialog even when a preloaded interstitial is ready. |
-| `rewardedInterstitialPreloadEnable` | `Boolean` | `false` | Same as `interstitialPreloadEnable`, for rewarded interstitials (buffer `rewardedInterstitialPreloadBufferSize`). |
+| `interstitialPreloadEnable` | `Boolean` | `false` | `FirebaseValue.INTERSTITIAL_PRE_LOAD_ENABLE`. `true`: **manual preload**. After every show (or failed show) one interstitial is loaded with `InterstitialAd.load()` and kept ready. If that load fails, the counter call just before the ad call checks again and loads one if none is ready, so the next counter ad can show. A counter call with no ad ready skips its turn (no loading dialog) and loads in the background. Ignored when `nextGenInterstitialPreloadEnable` is on. Both `false`: instant mode, one load when an ad is needed (with the loading dialog). |
+| `interstitialPreloadProgressEnable` | `Boolean` | `false` | Show the ~1s loading dialog even when a preloaded interstitial is ready (either preload mode). |
+| `rewardedInterstitialPreloadEnable` | `Boolean` | `false` | `true`: rewarded interstitials come from the GMA Next-Gen **preloader** (buffer `rewardedInterstitialPreloadBufferSize`), which refills itself after every show. `false`: instant mode. |
 | `rewardedInterstitialPreloadProgressEnable` | `Boolean` | `false` | Same as above, for rewarded interstitials. |
 | `everyNativeCtaColorChangeEnable` | `Boolean` | `false` | Rotate CTA gradients from `everyNativeCtaColor` per placement position. |
 | `everyNativeCtaColor` | `List<GradientColors>` | `emptyList()` | Gradient pool. `GradientColors(start: Int, end: Int)` takes ARGB ints. |
 | `darkTheme` | `Boolean` | `false` | Use `colorNativeBgDarkTheme` for native backgrounds. |
 | `openAdBeforeActivityShowEnable` | `Boolean` | `false` | See the app open section. |
-| `interstitialPreloadBufferSize` | `Int` | `1` | Ads kept ready by the interstitial preloader (preload mode only). Clamped to 1..5. A new value restarts the preloader on the next request. |
+| `interstitialPreloadBufferSize` | `Int` | `1` | Ads kept ready by the Next-Gen interstitial preloader (`nextGenInterstitialPreloadEnable` only). Clamped to 1..5. A new value restarts the preloader on the next request. |
 | `rewardedInterstitialPreloadBufferSize` | `Int` | `1` | Same, for rewarded interstitials. |
 | `nativePreloadEnable` | `Boolean` | `false` | `true`: native ads come from the Next-Gen **preloader**, which keeps `nativePreloadBufferSize` ads ready per ad unit and refills itself after every show. A frame with nothing buffered shows the shimmer and gets the next preloaded ad; if the preloader fails it falls back to an instant load. `false`: instant mode (the previous behaviour). Switching it off stops the preloaders on the next native call. |
 | `nativePreloadBufferSize` | `Int` | `1` | Native ads kept ready per ad unit (preload mode only). Clamped to 1..5. |
 | `bannerPreloadEnable` | `Boolean` | `false` | Same as `nativePreloadEnable`, for the anchored, rectangle and collapsible banners (one preloader per ad unit and banner size). |
 | `bannerPreloadBufferSize` | `Int` | `1` | Banners kept ready per ad unit and size (preload mode only). Clamped to 1..5. |
+| `nextGenInterstitialPreloadEnable` | `Boolean` | `false` | `FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE`. `true`: interstitials come from the GMA Next-Gen **preloader** API, which keeps `interstitialPreloadBufferSize` ads ready per ad unit and refills itself after every show; if it cannot start, an instant load is used. Wins over `interstitialPreloadEnable` when both are on (a warning is logged). Switching it off destroys the preloaders. |
 
 > All of these land on the mutable singleton `FirebaseValue`. You can also flip a single value at
 > runtime (e.g. `FirebaseValue.ALL_ADS_OFF_ENABLE = true`) without rebuilding the whole config.
@@ -1222,6 +1225,11 @@ The **first** eligible action shows an ad, then one every `threshold` actions.
 In both modes, when the counter fires but no ad is cached: with preload enabled the flow continues
 (`onAdClosed()`) and a load starts in the background; with preload disabled the ad is loaded on
 demand behind the loading dialog. Reset the counter any time with `resetInterstitialCounter()`.
+
+With manual preload (`interstitialPreloadEnable = true`, Next-Gen off), the counter call just
+before the ad call (the one that brings `count` up to `threshold`) checks for a ready ad and loads
+one if there is none. This retries a reload that failed after the last show, so the next counter
+ad is ready.
 
 ---
 
