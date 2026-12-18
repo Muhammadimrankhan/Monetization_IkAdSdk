@@ -551,6 +551,8 @@ Then start app open ads (after consent, never before):
 
 ```kotlin
 (application as MyApplication).initOpenAd(adReference = "open_app", enable = true)
+// Load the first app open ad right away; after each show the next one loads on its own.
+IkAdSdk.openAppAdController.loadOpenAd()
 ```
 
 ### Offline start: ads recover when the internet comes back
@@ -866,6 +868,12 @@ IkAdSdk.openAppAdController.initOpenAd(
     adRef = "open_app",
     openAdEnable = true
 )
+
+// Load the first ad now (after consent), so the first return to the app can show it.
+// Without this call the first load waits for the first foreground return.
+// After every show / failed show the next ad loads automatically. Safe to call repeatedly.
+IkAdSdk.openAppAdController.loadOpenAd()
+// or, without initOpenAd() first: loadOpenAd(context, "open_app")
 
 // Before launching a runtime permission dialog (otherwise returning triggers an open ad)
 IkAdSdk.openAppAdController.openAppAdDisableWhenPermissionCheck()

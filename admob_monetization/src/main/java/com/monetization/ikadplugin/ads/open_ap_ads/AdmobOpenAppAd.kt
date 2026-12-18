@@ -97,6 +97,32 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
 
     }
 
+    /**
+     * Loads the app open ad now, so it is ready the first time the user comes back to the app.
+     * After that, every show (or failed show) loads the next ad on its own.
+     *
+     * Call it after consent, e.g. right after [initOpenAd] in the startSplash callback.
+     * [context] and [adRef] are needed only when [initOpenAd] has not been called yet.
+     * Safe to call more than once: nothing is requested when an ad is already cached and fresh,
+     * a request is in flight, open ads are disabled, or ads cannot be requested
+     * (no consent, premium user, ads off).
+     */
+    @JvmOverloads
+    fun loadOpenAd(context: Context? = null, adRef: String? = null) {
+        if (context != null && appContext == null) appContext = context.applicationContext
+        if (!adRef.isNullOrEmpty()) this.adRef = adRef
+        if (appContext == null || this.adRef.isEmpty()) {
+            Log.w("IkAdSdk", "loadOpenAd: call initOpenAd() first or pass context and adRef")
+            return
+        }
+        if (!openAdEnable) {
+            Log.d("IkAdSdk", "loadOpenAd: open ad disabled, skipped")
+            return
+        }
+        Log.d("IkAdSdk", "loadOpenAd [${this.adRef}] available=$isAdAvailable")
+        fetchAd()
+    }
+
     fun setOpenAdControllerListener(listener: OpenAdControllerListener?) {
         this.openAdControllerListener = listener
     }

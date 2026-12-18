@@ -118,6 +118,8 @@ class MainActivity : AppCompatActivity() {
                 initFirst()
                 initOpenAd("open_app_id", true)
             }
+            // Load the first app open ad now; the next ones load after each show.
+            IkAdSdk.openAppAdController.loadOpenAd()
         }
         findViewById<Button>(R.id.btn_xml_qa).setOnClickListener {
             startActivity(Intent(this, XmlQaActivity::class.java))
