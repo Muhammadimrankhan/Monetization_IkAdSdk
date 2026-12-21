@@ -39,7 +39,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 object IkAdSdk {
     private var activityRef: WeakReference<Activity>? = null
 
+    /** Application context, kept for API calls that take no context (e.g. preLoadNativeAd(key, enable)). */
+    @Volatile
+    internal var appContext: Context? = null
+        private set
+
     fun setCurrentActivity(activity: Activity?) {
+        if (activity != null) appContext = activity.applicationContext
         activityRef = if (activity != null) {
             WeakReference(activity)
         } else {
@@ -89,6 +95,7 @@ object IkAdSdk {
         context: Activity, consentVerifyID: String = "", consentCallback: (Any) -> Unit
     ) {
 
+        appContext = context.applicationContext
         val consentManager = GoogleMobileAdsConsentManager.getInstance(context)
         startNetworkWatch(context)
         if (isConsentCheck) {
@@ -171,6 +178,7 @@ object IkAdSdk {
         if (!GoogleMobileAdsConsentManager.getInstance(context).canRequestAds) return false
         val appContext = context.applicationContext
         val appId = readAppId(appContext)
+        this.appContext = appContext
         if (appId.isNullOrBlank()) {
             Log.e(TAG, "Missing com.google.android.gms.ads.APPLICATION_ID meta-data; ads disabled.")
             return false

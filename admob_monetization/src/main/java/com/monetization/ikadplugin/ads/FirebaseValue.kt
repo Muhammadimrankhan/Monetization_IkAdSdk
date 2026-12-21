@@ -17,8 +17,11 @@ object FirebaseValue {
     var INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
     var REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE = 1
 
-    /** Native preload mode (Next-Gen preloader). Off = instant loading (default). */
+    /** Manual native preload: after every show one ad is loaded with NativeAdLoader and cached. */
     var NATIVE_PRE_LOAD_ENABLE = false
+
+    /** Next-Gen preloader API for natives. Wins over NATIVE_PRE_LOAD_ENABLE when both are on. */
+    var NEXTGEN_NATIVE_PRE_LOAD_ENABLE = false
     var NATIVE_PRELOAD_BUFFER_SIZE = 1
 
     /** Banner preload mode: anchored, rectangle and collapsible banners. Off = instant (default). */

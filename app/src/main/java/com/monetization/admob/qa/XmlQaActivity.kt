@@ -144,11 +144,8 @@ class XmlQaActivity : AppCompatActivity() {
             )
         }
 
-        button("13. Toggle native+banner preload (Firebase)") {
-            val on = !FirebaseValue.NATIVE_PRE_LOAD_ENABLE
-            FirebaseValue.NATIVE_PRE_LOAD_ENABLE = on
-            FirebaseValue.BANNER_PRE_LOAD_ENABLE = on
-            QaLog.log("native/banner mode=${if (on) "NEXT-GEN PRELOADER" else "INSTANT"}")
+        button("13. Cycle native preload mode (Firebase)") {
+            QaNativeMode.cycle()
         }
         button("14. Toggle native+banner buffer 1/2 (Firebase)") {
             val size = if (FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE == 1) 2 else 1
@@ -170,10 +167,25 @@ class XmlQaActivity : AppCompatActivity() {
             val bannerCfg = runCatching { BannerAdPreloader.getConfiguration("adaptive|${QaTestIds.BANNER}")?.bufferSize }.getOrNull()
             val collapse = n { BannerAdPreloader.getNumAdsAvailable("collapsible|${QaTestIds.COLLAPSIBLE_BANNER}") }
             QaLog.log(
-                "mode=${if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE) "preload" else "instant"} " +
+                "native mode=${QaNativeMode.label} hasAd=${IkAdSdk.nativeController.hasLargeAd()} " +
                     "native buffered=$native (buffer=$nativeCfg) banner buffered=$banner " +
                     "(buffer=$bannerCfg) collapsible buffered=$collapse"
             )
+        }
+
+        button("17. preLoadNativeAd(key, enable) [manual]") {
+            IkAdSdk.nativeController.preLoadNativeAd("home_native", true)
+            QaLog.log("preLoadNativeAd(home_native, true) called")
+        }
+        button("18. Show native in frame 0 (home_native)") {
+            IkAdSdk.nativeController.populateNativeAd(1, "home_native", this, true, frames[0]) {
+                QaLog.log("native frame0 onResult=$it")
+            }
+        }
+        button("19. Show native in frame 1 (details_native)") {
+            IkAdSdk.nativeController.populateNativeAd(4, "details_native", this, true, frames[1]) {
+                QaLog.log("native frame1 onResult=$it")
+            }
         }
 
         frames.forEach { root.addView(it) }

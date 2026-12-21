@@ -42,7 +42,12 @@ import com.monetization.ikadplugin.pref.AdSharedPreference
  * - When ads are off (premium, kill switch, no consent, offline) the frame is hidden.
  * - Cached ads expire after one hour.
  *
- * Preload mode (Firebase NATIVE_PRE_LOAD_ENABLE, off by default): ads come from the Next-Gen
+ * Manual preload (Firebase NATIVE_PRE_LOAD_ENABLE, off by default): after every show one ad is
+ * loaded with NativeAdLoader and cached for the next populate call; when nothing is cached the
+ * frame loads instantly. preLoadNativeAd(key, enable) fills the same cache.
+ *
+ * Next-Gen preload (Firebase NEXTGEN_NATIVE_PRE_LOAD_ENABLE, off by default, wins over manual):
+ * ads come from the Next-Gen
  * [NativeAdPreloader], which keeps NATIVE_PRELOAD_BUFFER_SIZE ads ready per ad unit and refills
  * itself after every show. A frame with nothing buffered shows the shimmer and gets the next
  * preloaded ad; if the preloader fails or cannot start, it falls back to an instant load.
@@ -90,7 +95,28 @@ class AdmobNativeAd {
 
     // region preload mode (Next-Gen preloader)
 
-    private val usePreloader: Boolean get() = FirebaseValue.NATIVE_PRE_LOAD_ENABLE
+    /** NEXTGEN_NATIVE_PRE_LOAD_ENABLE: ads come from the Next-Gen preloader API. */
+    private val usePreloader: Boolean get() = FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE
+
+    /**
+     * NATIVE_PRE_LOAD_ENABLE (and Next-Gen off): after every show one ad is loaded with
+     * NativeAdLoader and cached. A failed reload is not retried: the next show loads instantly.
+     */
+    private val useManualPreload: Boolean
+        get() = FirebaseValue.NATIVE_PRE_LOAD_ENABLE && !FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE
+
+    private var bothModesWarned = false
+
+    private fun warnIfBothModes() {
+        if (bothModesWarned) return
+        if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE && FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE) {
+            bothModesWarned = true
+            AdGate.logWarn(
+                "Native: NATIVE_PRE_LOAD_ENABLE and NEXTGEN_NATIVE_PRE_LOAD_ENABLE are both on; " +
+                        "the Next-Gen preloader is used."
+            )
+        }
+    }
 
     /** Application context for preloader analytics and paid events (no activity is kept). */
     private var preloaderContext: Context? = null
@@ -127,6 +153,7 @@ class AdmobNativeAd {
      * @return true while preload mode is on.
      */
     private fun syncPreloader(placement: String, context: Context): Boolean {
+        warnIfBothModes()
         if (!usePreloader) {
             preloader.stopAll()
             return false
@@ -293,10 +320,47 @@ class AdmobNativeAd {
         }
     }
 
+    /**
+     * Preloads a native for [adIdNativeReference]. With NEXTGEN_NATIVE_PRE_LOAD_ENABLE on it
+     * starts the Next-Gen preloader; otherwise it loads one ad with NativeAdLoader and caches it.
+     */
     fun preLoadNativeAd(adIdNativeReference: String, context: Context, enable: Boolean) {
         try {
             if (!enable || !AdGate.canRequestAds(context)) return
             if (syncPreloader(adIdNativeReference, context)) return // the SDK keeps the buffer full
+        } catch (e: Exception) {
+            AdClickDurationTracker.error(
+                context,
+                adType = "NATIVE",
+                stage = "PRELOAD",
+                placement = adIdNativeReference,
+                throwable = e,
+                message = "Native preload flow failed."
+            )
+            return
+        }
+        loadToCache(adIdNativeReference, context)
+    }
+
+    /**
+     * Manual preload: loads one native with NativeAdLoader and keeps it ready for the next
+     * populate call. Never uses the Next-Gen preloader API, whatever the Firebase values are.
+     * Nothing is requested when an ad is already cached for [adIDKey] or its load is running.
+     * Uses the application context the SDK kept (startSplash / any activity).
+     */
+    fun preLoadNativeAd(adIDKey: String, enable: Boolean) {
+        val context = IkAdSdk.appContext ?: IkAdSdk.getCurrentActivity()?.applicationContext
+        if (context == null) {
+            AdGate.logWarn("preLoadNativeAd($adIDKey): no context yet; call IkAdSdk.startSplash() first.")
+            return
+        }
+        if (!enable || !AdGate.canRequestAds(context)) return
+        loadToCache(adIDKey, context)
+    }
+
+    /** One NativeAdLoader request whose ad is cached (or handed to a frame already waiting). */
+    private fun loadToCache(adIdNativeReference: String, context: Context) {
+        try {
             dropExpired()
             if (cache.containsKey(adIdNativeReference)) return
             if (preloadsInFlight.containsKey(adIdNativeReference)) return
@@ -309,8 +373,9 @@ class AdmobNativeAd {
                 },
                 onFailed = {
                     preloadsInFlight.remove(adIdNativeReference)
+                    // Frames that waited for this preload load their own ad (instant load and show).
                     preloadWaiters.remove(adIdNativeReference)?.forEach { request ->
-                        if (isCurrent(request)) hideFrame(request)
+                        if (isCurrent(request)) loadForFrame(request)
                     }
                 }
             )
@@ -415,7 +480,12 @@ class AdmobNativeAd {
             )
             request.fragmentKey?.let { shownFragmentAds.add(it) }
             request.onResult?.invoke(true)
-            if (request.loadNewAd) {
+            if (useManualPreload) {
+                // Manual preload: keep the next native ready. A failed load is not retried here;
+                // the next populate loads instantly when nothing is cached.
+                AdGate.logInfo("Native manual preload after show: ${request.placement}")
+                loadToCache(request.placement, request.context.applicationContext)
+            } else if (request.loadNewAd) {
                 preLoadNativeAd(request.placement, request.context, request.enable)
             }
         } catch (e: Exception) {

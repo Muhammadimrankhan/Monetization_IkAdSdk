@@ -381,7 +381,9 @@ val adsConfig = AdsConfig(
     nativePreloadEnable = false,
     bannerPreloadEnable = false,
     // Interstitial: interstitialPreloadEnable = manual preload, this one = Next-Gen preloader API.
-    nextGenInterstitialPreloadEnable = false
+    nextGenInterstitialPreloadEnable = false,
+    // Native: nativePreloadEnable = manual preload, this one = Next-Gen preloader API.
+    nextGenNativePreloadEnable = false
 )
 
 FetchConfig.assignRemoteConfigValues(adsConfig)
@@ -417,11 +419,12 @@ FetchConfig.assignRemoteConfigValues(adsConfig)
 | `openAdBeforeActivityShowEnable` | `Boolean` | `false` | See the app open section. |
 | `interstitialPreloadBufferSize` | `Int` | `1` | Ads kept ready by the Next-Gen interstitial preloader (`nextGenInterstitialPreloadEnable` only). Clamped to 1..5. A new value restarts the preloader on the next request. |
 | `rewardedInterstitialPreloadBufferSize` | `Int` | `1` | Same, for rewarded interstitials. |
-| `nativePreloadEnable` | `Boolean` | `false` | `true`: native ads come from the Next-Gen **preloader**, which keeps `nativePreloadBufferSize` ads ready per ad unit and refills itself after every show. A frame with nothing buffered shows the shimmer and gets the next preloaded ad; if the preloader fails it falls back to an instant load. `false`: instant mode (the previous behaviour). Switching it off stops the preloaders on the next native call. |
-| `nativePreloadBufferSize` | `Int` | `1` | Native ads kept ready per ad unit (preload mode only). Clamped to 1..5. |
-| `bannerPreloadEnable` | `Boolean` | `false` | Same as `nativePreloadEnable`, for the anchored, rectangle and collapsible banners (one preloader per ad unit and banner size). |
+| `nativePreloadEnable` | `Boolean` | `false` | `FirebaseValue.NATIVE_PRE_LOAD_ENABLE`. `true`: **manual preload**. After every native show one ad is loaded with `NativeAdLoader` and cached (whatever `loadNewAd` says). The next `populateNativeAd` shows the cached ad at once; if the reload failed (nothing cached), it shows the shimmer and loads instantly. Ignored when `nextGenNativePreloadEnable` is on. `false`: instant mode (`loadNewAd` decides whether a new ad is preloaded after a show). |
+| `nativePreloadBufferSize` | `Int` | `1` | Native ads kept ready per ad unit by the Next-Gen preloader (`nextGenNativePreloadEnable` only). Clamped to 1..5. |
+| `bannerPreloadEnable` | `Boolean` | `false` | `true`: the anchored, rectangle and collapsible banners come from the GMA Next-Gen **preloader** (one per ad unit and banner size), which refills itself after every show; a banner with nothing buffered falls back to an instant load. `false`: instant mode. |
 | `bannerPreloadBufferSize` | `Int` | `1` | Banners kept ready per ad unit and size (preload mode only). Clamped to 1..5. |
 | `nextGenInterstitialPreloadEnable` | `Boolean` | `false` | `FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE`. `true`: interstitials come from the GMA Next-Gen **preloader** API, which keeps `interstitialPreloadBufferSize` ads ready per ad unit and refills itself after every show; if it cannot start, an instant load is used. Wins over `interstitialPreloadEnable` when both are on (a warning is logged). Switching it off destroys the preloaders. |
+| `nextGenNativePreloadEnable` | `Boolean` | `false` | `FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE`. `true`: natives come from the GMA Next-Gen **preloader** API, which keeps `nativePreloadBufferSize` ads ready per ad unit and refills itself after every show. A frame with nothing buffered shows the shimmer and waits up to 5 s, then loads instantly. Wins over `nativePreloadEnable` when both are on (a warning is logged). Switching it off destroys the preloaders. |
 
 > All of these land on the mutable singleton `FirebaseValue`. You can also flip a single value at
 > runtime (e.g. `FirebaseValue.ALL_ADS_OFF_ENABLE = true`) without rebuilding the whole config.
@@ -718,12 +721,17 @@ override fun onDestroy() {
 ### Native ad
 
 ```kotlin
-// Optional preload
+// Optional preload (Next-Gen preloader when nextGenNativePreloadEnable is on, else one cached ad)
 IkAdSdk.nativeController.preLoadNativeAd(
     adIdNativeReference = "home_native",
     context = this,
     enable = true
 )
+
+// Manual preload: one ad loaded with NativeAdLoader and cached, never the Next-Gen API.
+// No context needed (call it after IkAdSdk.startSplash()). The next populateNativeAd shows it,
+// on any placement; with nothing cached the frame loads instantly.
+IkAdSdk.nativeController.preLoadNativeAd(adIDKey = "home_native", enable = true)
 
 IkAdSdk.nativeController.populateNativeAd(
     adViewType = 4,                       // see "Native ad layout types"

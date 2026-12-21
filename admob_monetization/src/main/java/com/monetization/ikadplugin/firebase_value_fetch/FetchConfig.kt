@@ -48,6 +48,7 @@ object FetchConfig {
         FirebaseValue.REWARDED_INTERSTITIAL_PRELOAD_BUFFER_SIZE =
             adsConfig.rewardedInterstitialPreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
         FirebaseValue.NATIVE_PRE_LOAD_ENABLE = adsConfig.nativePreloadEnable
+        FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE = adsConfig.nextGenNativePreloadEnable
         FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE =
             adsConfig.nativePreloadBufferSize.coerceIn(1, MAX_PRELOAD_BUFFER)
         FirebaseValue.BANNER_PRE_LOAD_ENABLE = adsConfig.bannerPreloadEnable

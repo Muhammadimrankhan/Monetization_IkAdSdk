@@ -91,7 +91,7 @@ private fun Screen(content: @Composable () -> Unit) {
 private fun HomeScreen(activity: ComponentActivity, nav: NavController) = Screen {
     var mode by rememberSaveable { mutableIntStateOf(0) } // only to refresh the label
     var recompositions by rememberSaveable { mutableIntStateOf(0) }
-    BasicText("NAV HOME mode=${if (FirebaseValue.NATIVE_PRE_LOAD_ENABLE) "PRELOAD" else "INSTANT"} $mode r=$recompositions")
+    BasicText("NAV HOME mode=${QaNativeMode.label} $mode r=$recompositions")
     NavButton("N-1. Open feature") { nav.navigate("feature") }
     NavButton("N-8. Home recompose ($recompositions)") { recompositions++ }
     NavButton("N-9. Open XML activity") {
@@ -100,11 +100,8 @@ private fun HomeScreen(activity: ComponentActivity, nav: NavController) = Screen
     NavButton("N-10. Feature, popUpTo home inclusive") {
         nav.navigate("feature") { popUpTo("home") { inclusive = true } }
     }
-    NavButton("N-2. Toggle native+banner preload") {
-        val on = !FirebaseValue.NATIVE_PRE_LOAD_ENABLE
-        FirebaseValue.NATIVE_PRE_LOAD_ENABLE = on
-        FirebaseValue.BANNER_PRE_LOAD_ENABLE = on
-        QaLog.log("native/banner mode=${if (on) "PRELOAD" else "INSTANT"}")
+    NavButton("N-2. Cycle native preload mode") {
+        QaNativeMode.cycle()
         mode++
     }
     NavButton("N-7. Toggle native+banner buffer 1/2 (now ${FirebaseValue.NATIVE_PRELOAD_BUFFER_SIZE})") {
