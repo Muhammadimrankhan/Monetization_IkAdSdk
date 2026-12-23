@@ -25,6 +25,8 @@ object FetchConfig {
         FirebaseValue.colorNativeBgBorderStokes = adsConfig.colorNativeBgBorderStokes
         FirebaseValue.colorAdsAttribNative = adsConfig.colorAdsAttribNative
         FirebaseValue.interstitialCounterStartSplash = adsConfig.interstitialCounterStartSplash
+        FirebaseValue.RESET_INTERSTITIAL_COUNTER_AFTER_OPEN_AD_ENABLE =
+            adsConfig.resetInterstitialCounterAfterOpenAdEnable
         FirebaseValue.nativeShimmerBtnColorChange = adsConfig.nativeShimmerBtnColorChange
         FirebaseValue.nativeButtonThemeColorChange = adsConfig.nativeButtonThemeColorChange
         FirebaseValue.nativeAdsAttributionColorChange = adsConfig.nativeAdsAttributionColorChange

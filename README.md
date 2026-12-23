@@ -425,6 +425,7 @@ FetchConfig.assignRemoteConfigValues(adsConfig)
 | `bannerPreloadBufferSize` | `Int` | `1` | Banners kept ready per ad unit and size (preload mode only). Clamped to 1..5. |
 | `nextGenInterstitialPreloadEnable` | `Boolean` | `false` | `FirebaseValue.NEXTGEN_INTERSTITIAL_PRE_LOAD_ENABLE`. `true`: interstitials come from the GMA Next-Gen **preloader** API, which keeps `interstitialPreloadBufferSize` ads ready per ad unit and refills itself after every show; if it cannot start, an instant load is used. Wins over `interstitialPreloadEnable` when both are on (a warning is logged). Switching it off destroys the preloaders. |
 | `nextGenNativePreloadEnable` | `Boolean` | `false` | `FirebaseValue.NEXTGEN_NATIVE_PRE_LOAD_ENABLE`. `true`: natives come from the GMA Next-Gen **preloader** API, which keeps `nativePreloadBufferSize` ads ready per ad unit and refills itself after every show. A frame with nothing buffered shows the shimmer and waits up to 5 s, then loads instantly. Wins over `nativePreloadEnable` when both are on (a warning is logged). Switching it off destroys the preloaders. |
+| `resetInterstitialCounterAfterOpenAdEnable` | `Boolean` | `true` | `FirebaseValue.RESET_INTERSTITIAL_COUNTER_AFTER_OPEN_AD_ENABLE`. `true`: when an app open ad is dismissed the interstitial counter restarts, so the next counter interstitial needs the full threshold again. `false`: the counter carries on, so an interstitial that is due can show right after the app open ad. |
 
 > All of these land on the mutable singleton `FirebaseValue`. You can also flip a single value at
 > runtime (e.g. `FirebaseValue.ALL_ADS_OFF_ENABLE = true`) without rebuilding the whole config.
@@ -1233,6 +1234,11 @@ The **first** eligible action shows an ad, then one every `threshold` actions.
 In both modes, when the counter fires but no ad is cached: with preload enabled the flow continues
 (`onAdClosed()`) and a load starts in the background; with preload disabled the ad is loaded on
 demand behind the loading dialog. Reset the counter any time with `resetInterstitialCounter()`.
+
+When an app open ad is dismissed, the interstitial counter restarts by itself (to `0` in splash mode,
+`1` in main mode, the same values as after an interstitial). Set
+`resetInterstitialCounterAfterOpenAdEnable = false` to keep the count instead. An app open ad that
+fails to show does not reset it.
 
 With manual preload (`interstitialPreloadEnable = true`, Next-Gen off), the counter call just
 before the ad call (the one that brings `count` up to `threshold`) checks for a ready ad and loads

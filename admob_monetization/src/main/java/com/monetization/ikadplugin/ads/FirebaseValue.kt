@@ -50,6 +50,13 @@ object FirebaseValue {
     var IS_INTER_SHOWING = false
     var allAppInterstitialAdCount: Int = 0
 
+    /**
+     * true (default): dismissing an app open ad restarts the interstitial counter, so the next
+     * interstitial needs the full threshold again. false: the counter carries on, so an
+     * interstitial that is due can show right after the app open ad.
+     */
+    var RESET_INTERSTITIAL_COUNTER_AFTER_OPEN_AD_ENABLE = true
+
     /** Counter for [com.monetization.ikadplugin.ads.rewarded_interstitial.AdmobRewardedInterstitialAd.showRewardedInterstitial]; kept apart from the interstitial counter. */
     var rewardedInterstitialAdCount: Int = 0
     var allAppInterstitialAdCountChange: Int = 2

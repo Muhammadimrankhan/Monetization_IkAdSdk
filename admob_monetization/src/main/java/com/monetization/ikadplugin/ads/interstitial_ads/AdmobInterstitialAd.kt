@@ -555,6 +555,22 @@ class AdmobInterstitialAd {
         FirebaseValue.allAppInterstitialAdCount = 0
     }
 
+    /**
+     * An app open ad was dismissed: restart the counter as if an interstitial had just been shown.
+     * In main mode (interstitialCounterStartSplash = false) that value is 1, because 0 means
+     * "show on the next call" there.
+     */
+    internal fun onAppOpenAdDismissed() {
+        val before = FirebaseValue.allAppInterstitialAdCount
+        if (FirebaseValue.RESET_INTERSTITIAL_COUNTER_AFTER_OPEN_AD_ENABLE) {
+            FirebaseValue.allAppInterstitialAdCount =
+                if (FirebaseValue.interstitialCounterStartSplash) 0 else 1
+        }
+        AdGate.logInfo(
+            "App open ad dismissed: interstitial counter $before -> ${FirebaseValue.allAppInterstitialAdCount}"
+        )
+    }
+
     fun counterUpdateInterstitialCounter(counterEnable: Boolean) {
         if (counterEnable) {
             FirebaseValue.allAppInterstitialAdCount++

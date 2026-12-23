@@ -395,6 +395,8 @@ class AdmobOpenAppAd : LifecycleObserver, DefaultLifecycleObserver {
 
             override fun onAdDismissedFullScreenContent() = onMain {
                 AdGate.noteFullScreenAdClosed()
+                // Before the host is notified: it may ask for an interstitial from that callback.
+                IkAdSdk.interstitialController.onAppOpenAdDismissed()
                 mAppOpenAd = null
                 AdKeys.isShowingOpenAd = false
                 isOpenAdShowPending = false

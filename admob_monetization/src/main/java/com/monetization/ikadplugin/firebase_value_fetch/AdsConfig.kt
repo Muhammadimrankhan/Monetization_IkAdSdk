@@ -42,5 +42,7 @@ data class AdsConfig(
     /** true: interstitials come from the Next-Gen preloader (wins over interstitialPreloadEnable). */
     val nextGenInterstitialPreloadEnable: Boolean = false,
     /** true: natives come from the Next-Gen preloader (wins over nativePreloadEnable). */
-    val nextGenNativePreloadEnable: Boolean = false
+    val nextGenNativePreloadEnable: Boolean = false,
+    /** true (default): dismissing an app open ad restarts the interstitial counter. false: the counter carries on. */
+    val resetInterstitialCounterAfterOpenAdEnable: Boolean = true
 )
